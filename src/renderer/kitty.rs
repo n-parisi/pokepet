@@ -1,132 +1,304 @@
-use std::collections::HashSet;
+//! Kitty graphics protocol renderer.
+//!
+//! Two things about this protocol matter more than the protocol itself.
+//!
+//! **Animation is driven from here.** The protocol's own animation support
+//! (`a=f` frame transmission, `a=a` playback) is not universally implemented:
+//! Ghostty 1.3.1 answers `OK` to `a=t`/`a=p`/`a=d` but discards `a=f` and `a=a`
+//! without even an error reply. So every GIF frame is uploaded as its own still
+//! image and the placement is swapped each tick — two short escape sequences
+//! per pet per frame, and it works on every terminal that implements the base
+//! protocol, kitty included.
+//!
+//! **Placement differs inside a multiplexer.** Natively we position the cursor
+//! and place the image there: the sprite floats above the text, so erasing it
+//! is just withdrawing the placement and whatever you were reading underneath
+//! is untouched. Under tmux that breaks down — tmux defers syncing the real
+//! terminal's cursor, so by the time our passed-through placement reaches the
+//! terminal the cursor is wherever tmux last painted, and every pet lands in
+//! the same wrong spot. There we use Kitty's Unicode placeholders instead: the
+//! position is carried by ordinary text cells that tmux itself lays out, so it
+//! cannot drift. The cost is that those cells overwrite the pane's text.
+
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 
 use anyhow::Result;
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use image::{imageops, RgbaImage};
 
+use crate::renderer::tmux;
 use crate::sprite::gif::DecodedFrame;
 
 const CHUNK_SIZE: usize = 4096;
-/// Upload sprites at native 48×48; the terminal cell mapping handles scaling.
+/// Sprites are uploaded at their native 48×48; the cell footprint below does
+/// the scaling.
 const TARGET_PX: u32 = 48;
+/// Cell footprint of one sprite. The terminal scales the image to fit, so this
+/// is what decides how big a Pokemon looks and how much room it has to walk.
+pub const SPRITE_COLS: u16 = 6;
+pub const SPRITE_ROWS: u16 = 3;
+/// Frames per animation that fit in an image id (4 bits). Real sprites are 2–8.
+pub const MAX_FRAMES: usize = 16;
+
+/// The Unicode placeholder character and the combining marks that tell the
+/// terminal which row/column of the image a given cell shows. Only
+/// `SPRITE_COLS` of them are ever needed.
+const PLACEHOLDER: char = '\u{10EEEE}';
+const DIACRITICS: [char; 8] = [
+    '\u{0305}', '\u{030D}', '\u{030E}', '\u{0310}', '\u{0312}', '\u{033D}', '\u{033E}', '\u{033F}',
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    /// Cursor-positioned placements. Sprites float above the text.
+    Direct,
+    /// Placeholder cells positioned by the multiplexer. Overwrites text.
+    Placeholder,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Placed {
+    image_id: u32,
+    col: u16,
+    row: u16,
+}
 
 pub struct KittyRenderer {
+    mode: Mode,
+    /// Wrap graphics commands in tmux's DCS passthrough.
+    wrap: bool,
     uploaded: HashSet<u32>,
-    last_id: Option<u32>,
-    last_col: Option<u16>,
-    last_row: Option<u16>,
+    /// placement id → what is currently on screen for that placement
+    placed: HashMap<u32, Placed>,
+    seq: Vec<u8>,
+    cells: String,
 }
 
 impl KittyRenderer {
+    /// Pick the placement strategy from the environment.
     pub fn new() -> Self {
+        let in_tmux = tmux::inside_tmux();
+        Self::with_mode(
+            if in_tmux { Mode::Placeholder } else { Mode::Direct },
+            in_tmux,
+        )
+    }
+
+    pub fn with_mode(mode: Mode, wrap: bool) -> Self {
+        debug_assert!(SPRITE_COLS as usize <= DIACRITICS.len());
+        debug_assert!(SPRITE_ROWS as usize <= DIACRITICS.len());
         Self {
+            mode,
+            wrap,
             uploaded: HashSet::new(),
-            last_id: None,
-            last_col: None,
-            last_row: None,
+            placed: HashMap::new(),
+            seq: Vec::with_capacity(CHUNK_SIZE + 64),
+            cells: String::with_capacity(64),
         }
     }
 
-    /// Upload GIF frames as a Kitty multi-frame looping animation.
-    /// `flip = true` mirrors frames horizontally (for left-facing walk).
+    /// Transmit one frame as image `image_id` (RGBA, direct payload). No-op if
+    /// that id is already in the terminal's image store.
     pub fn upload(
         &mut self,
         image_id: u32,
-        frames: &[DecodedFrame],
+        frame: &DecodedFrame,
         flip: bool,
         out: &mut impl Write,
     ) -> Result<()> {
-        if self.uploaded.contains(&image_id) || frames.is_empty() {
+        if self.uploaded.contains(&image_id) {
             return Ok(());
         }
 
-        for (i, frame) in frames.iter().enumerate() {
-            let img = prepare_frame(&frame.pixels, flip);
-            let rgba = img.as_raw();
-            let encoded = B64.encode(rgba);
-            let bytes = encoded.as_bytes();
-            let chunks: Vec<&[u8]> = bytes.chunks(CHUNK_SIZE).collect();
-            let total = chunks.len();
-            let w = img.width();
-            let h = img.height();
-            let gap = frame.delay_ms;
+        let img = prepare_frame(&frame.pixels, flip);
+        let (w, h) = (img.width(), img.height());
+        let encoded = B64.encode(img.as_raw());
+        let bytes = encoded.as_bytes();
+        let last = bytes.len().div_ceil(CHUNK_SIZE).saturating_sub(1);
 
-            for (ci, chunk) in chunks.iter().enumerate() {
-                let more = if ci < total - 1 { 1u8 } else { 0u8 };
-                let chunk_str = std::str::from_utf8(chunk).unwrap_or("");
-
-                if i == 0 && ci == 0 {
-                    // First chunk of first frame: transmit with full metadata
-                    write!(
-                        out,
-                        "\x1b_Ga=T,f=32,i={},s={},v={},q=2,m={};{}\x1b\\",
-                        image_id, w, h, more, chunk_str
-                    )?;
-                } else if i == 0 {
-                    // Continuation of first frame
-                    write!(out, "\x1b_Gm={};{}\x1b\\", more, chunk_str)?;
-                } else if ci == 0 {
-                    // First chunk of subsequent frame (with inter-frame gap)
-                    write!(
-                        out,
-                        "\x1b_Ga=f,f=32,i={},z={},q=2,m={};{}\x1b\\",
-                        image_id, gap, more, chunk_str
-                    )?;
-                } else {
-                    write!(out, "\x1b_Gm={};{}\x1b\\", more, chunk_str)?;
-                }
+        for (i, chunk) in bytes.chunks(CHUNK_SIZE).enumerate() {
+            let more = u8::from(i < last);
+            if i == 0 {
+                self.gfx(
+                    out,
+                    &format!("a=t,f=32,i={image_id},s={w},v={h},q=2,m={more}"),
+                    chunk,
+                )?;
+            } else {
+                self.gfx(out, &format!("m={more}"), chunk)?;
             }
         }
 
-        // Start infinite loop playback
-        write!(out, "\x1b_Ga=a,i={},s=3,v=1,q=2;\x1b\\", image_id)?;
+        // Placeholder cells need a virtual placement to refer to.
+        if self.mode == Mode::Placeholder {
+            self.gfx(
+                out,
+                &format!(
+                    "a=p,U=1,i={image_id},c={SPRITE_COLS},r={SPRITE_ROWS},q=2"
+                ),
+                &[],
+            )?;
+        }
 
         self.uploaded.insert(image_id);
         Ok(())
     }
 
-    /// Delete old placement and re-place the animation at (col, row).
-    /// No-op if position and image ID haven't changed.
+    /// Show `image_id` at (col, row) for `placement`, replacing whatever that
+    /// placement was showing.
     pub fn place(
         &mut self,
+        placement: u32,
         image_id: u32,
         col: u16,
         row: u16,
         out: &mut impl Write,
     ) -> Result<()> {
-        if self.last_id == Some(image_id)
-            && self.last_col == Some(col)
-            && self.last_row == Some(row)
-        {
+        let target = Placed { image_id, col, row };
+        let prev = self.placed.get(&placement).copied();
+        if prev == Some(target) {
             return Ok(());
         }
 
-        // Delete all current placements to avoid ghost images
-        write!(out, "\x1b_Ga=d,d=a,q=2;\x1b\\")?;
-        // Position cursor (1-indexed)
-        write!(out, "\x1b[{};{}H", row + 1, col + 1)?;
-        // Place the animation
-        write!(out, "\x1b_Ga=p,i={},q=2;\x1b\\", image_id)?;
+        match self.mode {
+            Mode::Direct => {
+                // Reusing a placement id with a different image would leave the
+                // old one on screen, so retire it first.
+                if let Some(prev) = prev.filter(|p| p.image_id != image_id) {
+                    self.delete_placement(out, prev.image_id, placement)?;
+                }
+                // Plain CUP: tmux, if any, must see this itself.
+                write!(out, "\x1b[{};{}H", row + 1, col + 1)?;
+                self.gfx(
+                    out,
+                    &format!(
+                        "a=p,i={image_id},p={placement},c={SPRITE_COLS},r={SPRITE_ROWS},C=1,q=2"
+                    ),
+                    &[],
+                )?;
+            }
+            Mode::Placeholder => {
+                if let Some(prev) = prev.filter(|p| (p.col, p.row) != (col, row)) {
+                    blank_region(out, prev.col, prev.row)?;
+                }
+                self.write_placeholder_cells(out, image_id, col, row)?;
+            }
+        }
 
-        self.last_id = Some(image_id);
-        self.last_col = Some(col);
-        self.last_row = Some(row);
+        self.placed.insert(placement, target);
         Ok(())
     }
 
-    pub fn delete_all(&self, out: &mut impl Write) -> Result<()> {
-        write!(out, "\x1b_Ga=d,d=a,q=2;\x1b\\")?;
+    /// Remove one pet from the screen without touching the others.
+    pub fn clear(&mut self, placement: u32, out: &mut impl Write) -> Result<()> {
+        let Some(prev) = self.placed.remove(&placement) else {
+            return Ok(());
+        };
+        match self.mode {
+            Mode::Direct => self.delete_placement(out, prev.image_id, placement)?,
+            Mode::Placeholder => blank_region(out, prev.col, prev.row)?,
+        }
         Ok(())
     }
 
+    /// Remove every placement we made. Other programs' images are left alone —
+    /// `d=a` would delete theirs too.
+    pub fn clear_all(&mut self, out: &mut impl Write) -> Result<()> {
+        for placement in self.placed.keys().copied().collect::<Vec<_>>() {
+            self.clear(placement, out)?;
+        }
+        Ok(())
+    }
+
+    /// Drop our image data from the terminal on shutdown (uppercase `I`
+    /// deletes the image and its placements, still scoped to our own ids).
+    pub fn delete_ours(&mut self, out: &mut impl Write) -> Result<()> {
+        self.clear_all(out)?;
+        for image_id in std::mem::take(&mut self.uploaded) {
+            self.gfx(out, &format!("a=d,d=I,i={image_id},q=2"), &[])?;
+        }
+        Ok(())
+    }
+
+    /// Terminals may drop their image store on resize; forget what we think is
+    /// uploaded and placed so the next frame re-transmits.
     pub fn on_resize(&mut self) {
-        // Terminal cleared its image store on resize; re-upload everything
         self.uploaded.clear();
-        self.last_id = None;
-        self.last_col = None;
-        self.last_row = None;
+        self.placed.clear();
     }
+
+    /// One row of cells per sprite row: the foreground colour carries the image
+    /// id, the combining marks carry the cell's position inside the image.
+    fn write_placeholder_cells(
+        &mut self,
+        out: &mut impl Write,
+        image_id: u32,
+        col: u16,
+        row: u16,
+    ) -> Result<()> {
+        let (r, g, b) = (
+            (image_id >> 16) & 0xFF,
+            (image_id >> 8) & 0xFF,
+            image_id & 0xFF,
+        );
+        for y in 0..SPRITE_ROWS {
+            self.cells.clear();
+            for x in 0..SPRITE_COLS {
+                self.cells.push(PLACEHOLDER);
+                self.cells.push(DIACRITICS[y as usize]);
+                self.cells.push(DIACRITICS[x as usize]);
+            }
+            write!(
+                out,
+                "\x1b[{};{}H\x1b[38;2;{};{};{}m{}\x1b[39m",
+                row + y + 1,
+                col + 1,
+                r,
+                g,
+                b,
+                self.cells
+            )?;
+        }
+        Ok(())
+    }
+
+    fn delete_placement(
+        &mut self,
+        out: &mut impl Write,
+        image_id: u32,
+        placement: u32,
+    ) -> Result<()> {
+        self.gfx(out, &format!("a=d,d=i,i={image_id},p={placement},q=2"), &[])
+    }
+
+    fn gfx(&mut self, out: &mut impl Write, payload: &str, data: &[u8]) -> Result<()> {
+        self.seq.clear();
+        self.seq.extend_from_slice(b"\x1b_G");
+        self.seq.extend_from_slice(payload.as_bytes());
+        self.seq.push(b';');
+        self.seq.extend_from_slice(data);
+        self.seq.extend_from_slice(b"\x1b\\");
+        tmux::write_escaped(out, &self.seq, self.wrap)
+    }
+}
+
+impl Default for KittyRenderer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Overwrite a sprite's cell footprint with spaces (placeholder mode only —
+/// there is no placement to withdraw, the cells *are* the placement).
+fn blank_region(out: &mut impl Write, col: u16, row: u16) -> Result<()> {
+    for y in 0..SPRITE_ROWS {
+        write!(out, "\x1b[{};{}H", row + y + 1, col + 1)?;
+        for _ in 0..SPRITE_COLS {
+            out.write_all(b" ")?;
+        }
+    }
+    Ok(())
 }
 
 fn prepare_frame(img: &RgbaImage, flip: bool) -> RgbaImage {
@@ -142,12 +314,17 @@ fn prepare_frame(img: &RgbaImage, flip: bool) -> RgbaImage {
     }
 }
 
-/// Stable image ID encoding (species, shiny, walk, flip) — always >= 1.
-/// Reserves 4 bits per bool field, 12 bits for species.
-pub fn image_id(species_id: u16, shiny: bool, is_walk: bool, flip: bool) -> u32 {
-    let id = (species_id as u32) << 3
-        | (shiny as u32) << 2
-        | (is_walk as u32) << 1
-        | (flip as u32);
-    id.max(1)
+/// Stable image id per (species, shiny, walk, flip, frame). Always >= 1, since
+/// 0 is not a valid Kitty image id.
+///
+/// Layout: species 9 bits | shiny | walk | flip | frame 4 bits. Staying under
+/// 2^16 also keeps the id's high byte zero, which is what lets placeholder mode
+/// encode it in a 24-bit foreground colour without a third diacritic.
+pub fn image_id(species_id: u16, shiny: bool, is_walk: bool, flip: bool, frame: usize) -> u32 {
+    let mut v = u32::from(species_id) & 0x1FF;
+    v = (v << 1) | u32::from(shiny);
+    v = (v << 1) | u32::from(is_walk);
+    v = (v << 1) | u32::from(flip);
+    v = (v << 4) | (frame as u32 & 0xF);
+    v + 1
 }

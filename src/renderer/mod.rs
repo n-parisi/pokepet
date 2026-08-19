@@ -1,6 +1,7 @@
 pub mod detect;
 pub mod iterm2;
 pub mod kitty;
+pub mod tmux;
 pub mod unicode;
 
 pub use detect::detect;

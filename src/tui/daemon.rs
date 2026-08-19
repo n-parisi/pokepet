@@ -15,7 +15,8 @@ use crate::{
     animation::walk::Walker,
     renderer::{
         iterm2::{self, Iterm2Frames},
-        kitty::{image_id, KittyRenderer},
+        kitty::{self, image_id, KittyRenderer},
+        tmux,
         unicode::{self, RenderedFrame},
         RendererKind,
     },
@@ -50,6 +51,11 @@ struct PetActor {
     shiny: bool,
     walker: Walker,
     frame_idx: usize,
+    /// Kitty placement id — one per pet, so pets erase independently.
+    placement: u32,
+    /// Frame counts per animation, for the frame cursor.
+    idle_frames: usize,
+    walk_frames: usize,
     uframes: Option<UnicodeFrames>,
     iframes: Option<Iterm2Frames>,
     prev_col: Option<u16>,
@@ -57,9 +63,11 @@ struct PetActor {
 }
 
 impl PetActor {
+    #[allow(clippy::too_many_arguments)]
     async fn new(
         species_id: u16,
         shiny: bool,
+        placement: u32,
         cols: u16,
         rows: u16,
         sprite_cols: u16,
@@ -83,15 +91,26 @@ impl PetActor {
             None
         };
 
-        if renderer_kind == RendererKind::Kitty {
-            if let Some(s) = &sheet {
+        let mut idle_frames = 0;
+        let mut walk_frames = 0;
+
+        if let Some(s) = &sheet {
+            idle_frames = s.idle_frames().len().min(kitty::MAX_FRAMES);
+            walk_frames = s.walk_frames().len().min(kitty::MAX_FRAMES);
+
+            // The protocol's own animation (a=f/a=a) is not implemented by
+            // every terminal — Ghostty silently discards it — so each frame is
+            // uploaded as a still image and swapped by `draw` instead.
+            if renderer_kind == RendererKind::Kitty {
                 for &is_walk in &[false, true] {
                     let frames = if is_walk { s.walk_frames() } else { s.idle_frames() };
                     for &flip in &[false, true] {
-                        let _ = kitty.upload(
-                            image_id(s.species_id, s.shiny, is_walk, flip),
-                            frames, flip, out,
-                        );
+                        for (i, frame) in frames.iter().take(kitty::MAX_FRAMES).enumerate() {
+                            let _ = kitty.upload(
+                                image_id(s.species_id, s.shiny, is_walk, flip, i),
+                                frame, flip, out,
+                            );
+                        }
                     }
                 }
             }
@@ -105,6 +124,9 @@ impl PetActor {
             shiny,
             walker,
             frame_idx: 0,
+            placement,
+            idle_frames,
+            walk_frames,
             uframes,
             iframes,
             prev_col: None,
@@ -117,12 +139,21 @@ impl PetActor {
         self.frame_idx = self.frame_idx.wrapping_add(1);
     }
 
-    fn erase(&mut self, out: &mut impl Write, renderer_kind: RendererKind) {
-        if let (Some(pc), Some(pr)) = (self.prev_col, self.prev_row) {
-            match renderer_kind {
-                RendererKind::Unicode => { let _ = unicode::clear_frame(out, pc, pr); }
-                RendererKind::Iterm2  => { let _ = iterm2::clear_frame(out, pc, pr); }
-                RendererKind::Kitty   => {} // Kitty uses delete-all before each redraw
+    fn erase(&mut self, out: &mut impl Write, renderer_kind: RendererKind, kitty: &mut KittyRenderer) {
+        match renderer_kind {
+            // Kitty placements float above the text, so erasing is just
+            // withdrawing this pet's placement — no cells are overwritten and
+            // whatever you were reading underneath survives.
+            RendererKind::Kitty => { let _ = kitty.clear(self.placement, out); }
+            RendererKind::Unicode => {
+                if let (Some(pc), Some(pr)) = (self.prev_col, self.prev_row) {
+                    let _ = unicode::clear_frame(out, pc, pr);
+                }
+            }
+            RendererKind::Iterm2 => {
+                if let (Some(pc), Some(pr)) = (self.prev_col, self.prev_row) {
+                    let _ = iterm2::clear_frame(out, pc, pr);
+                }
             }
         }
     }
@@ -153,8 +184,13 @@ impl PetActor {
                 }
             }
             RendererKind::Kitty => {
-                let id = image_id(self.species_id, self.shiny, is_walk, flip);
-                let _ = kitty.place(id, col, row, out);
+                let n = if is_walk { self.walk_frames } else { self.idle_frames };
+                if n > 0 {
+                    let id = image_id(
+                        self.species_id, self.shiny, is_walk, flip, self.frame_idx % n,
+                    );
+                    let _ = kitty.place(self.placement, id, col, row, out);
+                }
             }
         }
 
@@ -195,7 +231,7 @@ pub async fn run(renderer_kind: RendererKind) -> Result<()> {
     }
 
     let (sprite_cols, sprite_rows) = match renderer_kind {
-        RendererKind::Kitty   => (6u16, 3u16),
+        RendererKind::Kitty   => (kitty::SPRITE_COLS, kitty::SPRITE_ROWS),
         RendererKind::Iterm2  => (iterm2::SPRITE_COLS, iterm2::SPRITE_ROWS),
         RendererKind::Unicode => (unicode::SPRITE_COLS, unicode::SPRITE_ROWS),
     };
@@ -205,9 +241,10 @@ pub async fn run(renderer_kind: RendererKind) -> Result<()> {
 
     // Build one actor per alive pet
     let mut actors: Vec<PetActor> = Vec::with_capacity(alive.len());
-    for (species_id, shiny) in alive {
+    for (i, (species_id, shiny)) in alive.into_iter().enumerate() {
         let actor = PetActor::new(
             species_id, shiny,
+            i as u32 + 1, // placement ids must be >= 1
             cols, rows,
             sprite_cols, sprite_rows,
             &mut rng,
@@ -219,6 +256,13 @@ pub async fn run(renderer_kind: RendererKind) -> Result<()> {
     }
 
     let mut last_tick = Instant::now();
+    // tmux knows nothing about placements made through passthrough, so it will
+    // not clear them when you switch windows — the sprites would hang over an
+    // unrelated window. Poll the pane's visibility (one cheap `tmux
+    // display-message` per second) and withdraw while it is off-screen.
+    let watch_visibility = renderer_kind == RendererKind::Kitty && tmux::inside_tmux();
+    let mut visible = true;
+    let mut ticks: u32 = 0;
 
     save_cursor(&mut out)?;
     draw_hint(&mut out, cols, rows, &party)?;
@@ -248,6 +292,23 @@ pub async fn run(renderer_kind: RendererKind) -> Result<()> {
         }
         last_tick = now;
 
+        ticks = ticks.wrapping_add(1);
+        if watch_visibility && ticks % 8 == 0 {
+            let now_visible = tmux::pane_visible();
+            if now_visible != visible {
+                visible = now_visible;
+                if !visible {
+                    save_cursor(&mut out)?;
+                    kitty.clear_all(&mut out)?;
+                    restore_cursor(&mut out)?;
+                    out.flush()?;
+                }
+            }
+        }
+        if !visible {
+            continue;
+        }
+
         // Advance all walkers
         for a in &mut actors {
             a.tick(&mut rng);
@@ -257,7 +318,7 @@ pub async fn run(renderer_kind: RendererKind) -> Result<()> {
 
         // Erase all previous positions first (avoids partial overdraw)
         for a in &mut actors {
-            a.erase(&mut out, renderer_kind);
+            a.erase(&mut out, renderer_kind, &mut kitty);
         }
         // Draw all at new positions
         for a in &mut actors {
@@ -271,10 +332,10 @@ pub async fn run(renderer_kind: RendererKind) -> Result<()> {
     // ── Cleanup ───────────────────────────────────────────────────────────────
     save_cursor(&mut out)?;
     for a in &mut actors {
-        a.erase(&mut out, renderer_kind);
+        a.erase(&mut out, renderer_kind, &mut kitty);
     }
     if renderer_kind == RendererKind::Kitty {
-        kitty.delete_all(&mut out)?;
+        kitty.delete_ours(&mut out)?;
     }
     write!(out, "\x1b[{};1H\x1b[2K", rows)?; // clear hint row
     restore_cursor(&mut out)?;

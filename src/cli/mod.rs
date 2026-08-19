@@ -29,16 +29,19 @@ pub enum Commands {
     },
     /// Show all Pokemon currently in your party (with slot numbers)
     Status,
-    /// Add another Pokemon by name or number (up to 6 walk at once)
+    /// Add another Pokemon by name or number (up to 6 walk at once);
+    /// with no argument, opens the interactive picker
     Add {
-        /// Pokemon name or number (e.g. "pikachu" or "25")
-        pokemon: String,
-        /// Force shiny variant
+        /// Pokemon name or number (e.g. "pikachu" or "25"); omit to open the picker
+        pokemon: Option<String>,
+        /// Force shiny variant (ignored when opening the picker)
         #[arg(long)]
         shiny: bool,
     },
-    /// Browse all 493 Pokemon with live sprite preview and add to party
+    /// List every Pokemon in the pokedex by generation, with numbers
     Pokemon,
+    /// Browse all 493 Pokemon with live sprite preview and add to your party
+    Pick,
     /// Remove a Pokemon from your party by its slot number (see `petcli status`)
     Remove {
         /// Slot number shown in `petcli status` (e.g. 2 to remove the 2nd Pokemon)

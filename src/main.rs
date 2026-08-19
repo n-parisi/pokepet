@@ -38,12 +38,22 @@ async fn main() -> Result<()> {
         }
 
         Some(Commands::Add { pokemon, shiny }) => {
-            commands::add_pokemon(&mut party, &pokemon, shiny)?;
+            match pokemon {
+                // `petcli add pikachu` → add directly by name/number
+                Some(name) => commands::add_pokemon(&mut party, &name, shiny)?,
+                // Bare `petcli add` → open the TUI picker (it has its own
+                // shiny toggle, so `--shiny` is ignored here)
+                None => picker::run(&mut party, renderer_kind).await?,
+            }
             persist::save(&party)?;
             run::restart_if_running(&party, renderer_kind).await?;
         }
 
         Some(Commands::Pokemon) => {
+            commands::list_pokemon();
+        }
+
+        Some(Commands::Pick) => {
             // Open TUI picker; user may add one or more Pokemon
             picker::run(&mut party, renderer_kind).await?;
             persist::save(&party)?;

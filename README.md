@@ -15,16 +15,17 @@ petcli stop       # remove all pets
 
 | Feature | Detail |
 |---|---|
-| Animated sprites | Idle + walk GIFs at 8fps, 48×48px source |
+| Animated sprites | Idle + walk GIFs at 8fps, 48×48px source, animated by the app itself |
 | Two renderers | Kitty graphics protocol (pixel-perfect) · Unicode half-blocks (universal fallback) |
-| Full Gen 1–4 | 493 Pokemon via the vscode-pokemon sprite pack |
+| Full Gen 1–4 | 493 Pokemon via the vscode-pokemon sprite pack, shiny included |
 | Gen 5+ fallback | PokeAPI animated sprites (Gen 5 Black/White) · static PNG otherwise |
-| Shiny variants | `--shiny` flag or toggle inside the picker |
+| Shiny variants | `--shiny` flag or `s` inside the picker — animated for Gen 1–4 |
 | TUI picker | Searchable list with live sprite preview, filterable by generation |
 | Multi-pet | Up to 6 pets, each with its own independent 2D bouncing walker |
 | Background daemon | Detached process, PID-managed, lives inside your current terminal session |
 | Cursor-safe | Cursor position never moves — uses DECSC/DECRC save/restore each frame |
-| XDG-compliant | Data in `~/.local/share/petcli/` — sprites cached locally after first fetch |
+| Non-destructive | Outside a multiplexer, sprites float *above* your text and erase without touching it |
+| tmux-aware | Graphics are wrapped in DCS passthrough and positioned with Unicode placeholders |
 
 ---
 
@@ -48,8 +49,8 @@ petcli stop       # remove all pets
 **Requirements:** Rust stable toolchain, internet on first run.
 
 ```bash
-git clone https://github.com/drayy/petcli
-cd petcli
+git clone https://github.com/draytht/cli-pokemon
+cd cli-pokemon
 cargo install --path . --locked
 ```
 
@@ -90,12 +91,19 @@ petcli add eevee --shiny
 ### All commands
 
 ```bash
-petcli add [name|number] [--shiny]   # add a pet (no args = open picker)
+petcli                               # start the daemon for the saved party
+petcli add [name|number] [--shiny]   # add a pet (no args = open the picker)
+petcli pick                          # open the picker explicitly
 petcli set <name|number> [--shiny]   # replace the whole party with one Pokemon
 petcli status                        # show current party
+petcli remove <n>                    # remove the nth pet shown by `status`
 petcli pokemon                       # list all 493 available Pokemon
-petcli stop                          # kill the daemon and clear all pets
+petcli reset                         # wipe the party
+petcli stop                          # stop the daemon and clear pets from the screen
 ```
+
+`stop` leaves the saved party alone, so a later `petcli` brings the same team
+back. Use `reset` to actually wipe it.
 
 ---
 
@@ -104,28 +112,55 @@ petcli stop                          # kill the daemon and clear all pets
 `petcli` spawns a background daemon that re-opens the current terminal directly (`/dev/tty` on Linux/macOS, `CONOUT$` on Windows). Each frame:
 
 1. Cursor position is saved with `\x1b7` (DECSC)
-2. Previous sprite cells are erased
-3. All pets are drawn at new positions
+2. Each pet's previous sprite is withdrawn — its placement is deleted, or in
+   placeholder mode its cells are blanked
+3. All pets are drawn at their new positions, one image per animation frame
 4. Cursor is restored with `\x1b8` (DECRC)
 
 Your shell prompt and typing are completely unaffected. Pets bounce off all four terminal edges using a 2D velocity walker (think DVD screensaver). Terminal size is queried live via `TIOCGWINSZ` so resizing is handled correctly.
 
-The daemon is managed via a PID file at `~/.local/share/petcli/daemon.pid` (Linux/macOS) or `%APPDATA%\petcli\daemon.pid` (Windows). `petcli stop` sends `SIGTERM` on Unix or runs `taskkill /F /PID` on Windows, then removes the file.
+The daemon is managed via a PID file next to the saved party — `~/.local/share/petcli/daemon.pid` on Linux, `~/Library/Application Support/petcli/daemon.pid` on macOS, `%APPDATA%\petcli\daemon.pid` on Windows. `petcli stop` sends `SIGTERM` on Unix or runs `taskkill /F /PID` on Windows, then removes the file.
 
 ---
 
 ## Renderer detection
 
-Auto-detected at startup:
+The terminal is *asked*, not guessed. `petcli` sends the Kitty graphics support
+query (`a=q`) followed by a primary-DA sentinel and waits for the reply, wrapping
+the query in tmux passthrough when it is running in a pane. One round trip
+answers both questions that matter: does the terminal draw images, and does
+anything we emit actually reach it? Environment sniffing
+(`$KITTY_WINDOW_ID`, `$GHOSTTY_RESOURCES_DIR`, `$TERM_PROGRAM`) is only the
+fallback for when there is no tty to talk to — those variables leak in both
+directions once tmux is involved.
 
 | Terminal | Renderer |
 |---|---|
-| Kitty | Kitty graphics protocol (pixel-perfect, native 48×48) |
-| WezTerm | Kitty graphics protocol |
-| Ghostty | Kitty graphics protocol |
-| Alacritty, tmux, everything else | Unicode half-blocks (`▀`) with ANSI 256-color |
+| Kitty, Ghostty, WezTerm | Kitty graphics protocol, cursor-positioned placements |
+| Any of those inside tmux | Kitty graphics protocol, Unicode-placeholder placements |
+| iTerm2, Warp, Tabby | iTerm2 inline images |
+| Alacritty, Terminal.app, anything that does not answer | Unicode half-blocks (`▀`) with ANSI 256-color |
 
-Detection checks `$TERM == xterm-kitty` or `$KITTY_WINDOW_ID`. Override with `PETCLI_RENDERER=kitty` or `PETCLI_RENDERER=unicode`.
+Override with `PETCLI_RENDERER=kitty`, `iterm2`, or `unicode`.
+
+### Why tmux needs a different placement strategy
+
+tmux parses an APC string (`ESC _ … ESC \`) as a *title-setting* sequence, so a
+raw graphics command written to `/dev/tty` in a pane is swallowed whole — the
+sprite never appears and the base64 payload turns up in `#{pane_title}`.
+Wrapping it in DCS passthrough (needs `set -g allow-passthrough on`) gets the
+bytes to the real terminal, but placement then breaks in a subtler way: tmux
+defers syncing the real cursor, so a passed-through "place at the cursor"
+command lands wherever tmux last painted and every pet piles up in the same
+wrong spot.
+
+Under tmux the sprite is therefore positioned with Kitty's Unicode
+placeholders: the image is transmitted through passthrough, and its position is
+carried by ordinary text cells (`U+10EEEE` plus row/column combining marks, the
+image id encoded in the foreground colour) that tmux lays out itself. Positions
+are then exact by construction. The tradeoff is that those cells are real text,
+so sprites overwrite whatever they walk across. Outside tmux, placements float
+above the text and cost it nothing.
 
 ---
 
@@ -135,8 +170,7 @@ Sprites are fetched on first use and cached in `~/.local/share/petcli/sprites/`.
 
 | Generation | Source |
 |---|---|
-| Gen 1–4 non-shiny | [jakobhoeg/vscode-pokemon](https://github.com/jakobhoeg/vscode-pokemon) — proper `idle_8fps.gif` + `walk_8fps.gif` |
-| Gen 1–4 shiny | PokeAPI static shiny PNG (no animation available) |
+| Gen 1–4 | [jakobhoeg/vscode-pokemon](https://github.com/jakobhoeg/vscode-pokemon) — `default_*_8fps.gif` / `shiny_*_8fps.gif`, idle + walk |
 | Gen 5 | PokeAPI Black/White animated sprites |
 | Gen 6–9 | PokeAPI static PNG |
 
@@ -148,9 +182,18 @@ Walk frames play while the pet is moving; idle frames play when standing still (
 
 **Gen 5–9 walk animation** — The vscode-pokemon pack only covers Gen 1–4. PokeAPI has animated sprites for Gen 5 but only a single-direction loop, not a walk/idle split. Gen 6+ have no animation at all in any freely-licensed pack.
 
-**Shiny Gen 1–4** — The vscode-pokemon pack ships non-shiny only. Shiny requests for Gen 1–4 fall back to a static PokeAPI PNG.
+**Protocol-level animation is unused** — Kitty's own animation (`a=f` frame
+transmission, `a=a` playback) is not implemented everywhere: Ghostty 1.3.1
+discards both without a reply. Every frame is uploaded as its own image and the
+placement is swapped each tick instead, which works on any terminal that
+implements the base protocol at the cost of some image store per pet.
 
-**Kitty multi-image erase** — The Kitty renderer issues `a=d,d=a` (delete all placements) before each redraw. If other Kitty images are on screen (e.g. from another tool), they would also be cleared.
+**Sprites overwrite text under tmux** — see *Why tmux needs a different
+placement strategy*. Outside tmux nothing is overwritten.
+
+**A few pack folder names do not resolve** — `mr-mime`, `nidoran♀`/`nidoran♂`
+and friends are named differently in the sprite pack, so they fall back to
+PokeAPI's Gen 5 animation instead of the Gen 1–4 walk cycle.
 
 **No true fork** — The daemon is launched via `Command::new(current_exe())` with a hidden `--daemon` flag rather than `fork(2)`. An extra `petcli` process will appear in `ps` (Linux/macOS) or Task Manager (Windows).
 
@@ -170,7 +213,9 @@ src/
 ├── animation/
 │   └── walk.rs         2D bouncing walker — per-pet, independent velocity
 ├── renderer/
-│   ├── kitty.rs        Kitty APC graphics protocol renderer
+│   ├── detect.rs       capability probe (asks the terminal, then env fallback)
+│   ├── kitty.rs        Kitty graphics renderer: direct + placeholder placement
+│   ├── tmux.rs         DCS passthrough, pane visibility, tmux detection
 │   └── unicode.rs      half-block Unicode renderer (▀, ANSI 256-color)
 ├── sprite/
 │   ├── fetch.rs        HTTP fetch + local disk cache (vscode-pokemon → PokeAPI)

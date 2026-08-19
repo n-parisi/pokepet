@@ -36,12 +36,13 @@ fn gen_folder(species_id: u16) -> &'static str {
     }
 }
 
-fn vspoke_url(name: &str, species_id: u16, anim: &str) -> String {
+fn vspoke_url(name: &str, species_id: u16, variant: &str, anim: &str) -> String {
     format!(
-        "{}/{}/{}/default_{}_8fps.gif",
+        "{}/{}/{}/{}_{}_8fps.gif",
         VSPOKE_BASE,
         gen_folder(species_id),
         normalize_name(name),
+        variant,
         anim
     )
 }
@@ -64,8 +65,8 @@ async fn get_bytes(client: &reqwest::Client, url: &str) -> Option<Vec<u8>> {
 /// Returns `(idle_bytes, walk_bytes_opt, is_gif)`.
 ///
 /// Strategy (in order):
-/// 1. vscode-pokemon repo — separate idle + walk GIFs (Gen 1–4, non-shiny)
-/// 2. PokeAPI Gen 5 animated GIF (shiny or Gen 5+) — used for both idle and walk
+/// 1. vscode-pokemon repo — separate idle + walk GIFs (Gen 1–4, shiny or not)
+/// 2. PokeAPI Gen 5 animated GIF (Gen 5+, or Gen 1–4 not in the pack)
 /// 3. PokeAPI static PNG — single frame fallback
 pub async fn fetch_sprite_pair(
     species_id: u16,
@@ -80,10 +81,15 @@ pub async fn fetch_sprite_pair(
         .timeout(std::time::Duration::from_secs(15))
         .build()?;
 
-    // 1. Try vscode-pokemon (Gen 1–4, non-shiny only)
-    if !shiny && species_id <= 493 {
-        let idle_cache = cache_path("vspoke", &format!("{}-idle.gif", species_id))?;
-        let walk_cache = cache_path("vspoke", &format!("{}-walk.gif", species_id))?;
+    // 1. Try vscode-pokemon (Gen 1–4): animated idle + walk, shiny included
+    if (1..=493).contains(&species_id) {
+        let variant   = if shiny { "shiny" } else { "default" };
+        let shiny_tag = if shiny { "-shiny" } else { "" };
+
+        let idle_cache =
+            cache_path("vspoke", &format!("{}{}-idle.gif", species_id, shiny_tag))?;
+        let walk_cache =
+            cache_path("vspoke", &format!("{}{}-walk.gif", species_id, shiny_tag))?;
 
         if idle_cache.exists() {
             let idle = std::fs::read(&idle_cache)?;
@@ -95,8 +101,8 @@ pub async fn fetch_sprite_pair(
             return Ok((idle, walk, true));
         }
 
-        let idle_url = vspoke_url(name, species_id, "idle");
-        let walk_url = vspoke_url(name, species_id, "walk");
+        let idle_url = vspoke_url(name, species_id, variant, "idle");
+        let walk_url = vspoke_url(name, species_id, variant, "walk");
 
         if let Some(idle) = get_bytes(&client, &idle_url).await {
             std::fs::write(&idle_cache, &idle)?;

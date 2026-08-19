@@ -604,16 +604,23 @@ fn render_sprite_preview(
 
     match renderer_kind {
         RendererKind::Kitty => {
-            let (sprite_cols, sprite_rows) = (6u16, 3u16);
+            use crate::renderer::kitty;
+            let (sprite_cols, sprite_rows) = (kitty::SPRITE_COLS, kitty::SPRITE_ROWS);
             let col = inner_x + inner_w.saturating_sub(sprite_cols) / 2;
             let row = inner_y + inner_h.saturating_sub(sprite_rows) / 2;
 
             let frames = sheet.idle_frames();
             if !frames.is_empty() {
-                let id = image_id(sheet.species_id, sheet.shiny, false, false);
+                // Preview animates the same way the daemon does: one image per
+                // frame, swapped under a single placement id (kept clear of the
+                // party's 1..=6 so a running daemon's pets are never disturbed).
+                const PREVIEW_PLACEMENT: u32 = 99;
+                let n = frames.len().min(kitty::MAX_FRAMES);
+                let i = frame_idx % n;
+                let id = image_id(sheet.species_id, sheet.shiny, false, false, i);
                 let mut out = io::stdout();
-                let _ = state.kitty.upload(id, frames, false, &mut out);
-                let _ = state.kitty.place(id, col, row, &mut out);
+                let _ = state.kitty.upload(id, &frames[i], false, &mut out);
+                let _ = state.kitty.place(PREVIEW_PLACEMENT, id, col, row, &mut out);
             }
         }
         RendererKind::Iterm2 => {
