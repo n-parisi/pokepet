@@ -26,6 +26,8 @@ petcli stop       # remove all pets
 | Cursor-safe | Cursor position never moves — uses DECSC/DECRC save/restore each frame |
 | Non-destructive | Outside a multiplexer, sprites float *above* your text and erase without touching it |
 | tmux-aware | Graphics are wrapped in DCS passthrough and positioned with Unicode placeholders |
+| Configurable | Speed, sprite size, and free-roam vs walking the bottom — see [Settings](#settings) |
+| Behaviour | Pets turn around on their own, stop to idle, and stand at varying depths |
 
 ---
 
@@ -105,6 +107,34 @@ petcli stop                          # stop the daemon and clear pets from the s
 `stop` leaves the saved party alone, so a later `petcli` brings the same team
 back. Use `reset` to actually wipe it.
 
+### Settings
+
+```bash
+petcli config                        # show every setting and where they are stored
+petcli config speed                  # show one setting
+petcli config speed 0.5              # set one; a running daemon restarts itself
+```
+
+| Key | Default | Range | Effect |
+|---|---|---|---|
+| `speed` | `1.0` | 0.1–5.0 | Pace multiplier. `1.0` is ~1.2–3.2 columns/second |
+| `movement` | `free` | `free`, `ground` | `free` bounces around the whole terminal; `ground` walks the bottom, left and right only |
+| `size` | `10` | 4–40 | Sprite width in cells. Height is derived from the terminal's cell aspect so sprites stay square |
+| `depth` | `3` | 1–6 | `ground` mode only: how many rows deep the walkable strip is, so a party stands at varying depths instead of in one line. `1` pins everyone to a single line |
+
+Settings live in `$XDG_CONFIG_HOME/petcli/config.toml`, defaulting to
+`~/.config/petcli/config.toml` — including on macOS, since a file you edit by
+hand does not belong in `~/Library/Application Support`. Editing it directly
+works just as well as the `config` command; the daemon reads it at startup.
+
+```toml
+[pets]
+speed = 0.6
+movement = "ground"
+size = 12
+depth = 3
+```
+
 ---
 
 ## How it works
@@ -174,7 +204,8 @@ Sprites are fetched on first use and cached in `~/.local/share/petcli/sprites/`.
 | Gen 5 | PokeAPI Black/White animated sprites |
 | Gen 6–9 | PokeAPI static PNG |
 
-Walk frames play while the pet is moving; idle frames play when standing still (currently pets always walk).
+Walk frames play while a pet is moving; the idle animation plays during the
+breathers it takes between walks.
 
 ---
 

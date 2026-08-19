@@ -168,6 +168,10 @@ impl PickerState {
             .map(|p| p.species_id)
             .collect();
 
+        // The preview panel is roomy, so it gets a bigger sprite than the pets
+        // walking around the terminal.
+        let (preview_cols, preview_rows) = crate::renderer::sprite_cells(16);
+
         let mut s = Self {
             filtered: Vec::new(),
             list_state: ListState::default(),
@@ -178,7 +182,7 @@ impl PickerState {
             sprite: SpriteCache::new(),
             sprite_tx: tx,
             sprite_rx: rx,
-            kitty: KittyRenderer::new(),
+            kitty: KittyRenderer::new(preview_cols, preview_rows),
             party_ids,
             added: None,
         };
@@ -605,7 +609,7 @@ fn render_sprite_preview(
     match renderer_kind {
         RendererKind::Kitty => {
             use crate::renderer::kitty;
-            let (sprite_cols, sprite_rows) = (kitty::SPRITE_COLS, kitty::SPRITE_ROWS);
+            let (sprite_cols, sprite_rows) = state.kitty.footprint();
             let col = inner_x + inner_w.saturating_sub(sprite_cols) / 2;
             let row = inner_y + inner_h.saturating_sub(sprite_rows) / 2;
 

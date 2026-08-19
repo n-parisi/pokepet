@@ -79,10 +79,16 @@ pub fn draw_frame(out: &mut impl Write, frame: &RenderedFrame, col: u16, row: u1
     Ok(())
 }
 
-/// Erase the sprite area at (col, row) by overwriting with spaces.
-pub fn clear_frame(out: &mut impl Write, col: u16, row: u16) -> Result<()> {
-    let blank: String = " ".repeat(SPRITE_COLS as usize + 1);
-    for r in 0..SPRITE_ROWS {
+/// Erase a sprite footprint of `cols`×`rows` cells at (col, row).
+pub fn clear_frame_sized(
+    out: &mut impl Write,
+    col: u16,
+    row: u16,
+    cols: u16,
+    rows: u16,
+) -> Result<()> {
+    let blank: String = " ".repeat(cols as usize + 1);
+    for r in 0..rows {
         queue!(out, MoveTo(col, row + r), Print(&blank))?;
     }
     Ok(())

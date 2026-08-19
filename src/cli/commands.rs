@@ -1,6 +1,7 @@
 use anyhow::{bail, Result};
 
 use crate::{
+    config::{self, Config, Movement},
     error::PetcliError,
     state::{
         party::Party,
@@ -112,6 +113,107 @@ pub fn reset_party(party: &mut Party) {
     println!("Run `petcli pokemon` to add new ones.");
 }
 
+/// Print every setting with its current value and accepted range.
+pub fn show_config(cfg: &Config) {
+    println!("Settings:");
+    println!(
+        "  {:<10} {:<10} pace multiplier ({}-{})",
+        "speed",
+        fmt_speed(cfg.pets.speed),
+        fmt_speed(*config::SPEED_RANGE.start()),
+        fmt_speed(*config::SPEED_RANGE.end()),
+    );
+    println!(
+        "  {:<10} {:<10} free | ground",
+        "movement",
+        cfg.pets.movement.as_str(),
+    );
+    println!(
+        "  {:<10} {:<10} sprite width in cells ({}-{})",
+        "size",
+        cfg.pets.size,
+        config::SIZE_RANGE.start(),
+        config::SIZE_RANGE.end(),
+    );
+    println!(
+        "  {:<10} {:<10} ground mode: rows deep the strip is ({}-{})",
+        "depth",
+        cfg.pets.depth,
+        config::DEPTH_RANGE.start(),
+        config::DEPTH_RANGE.end(),
+    );
+    println!();
+    println!("Change with `petcli config <key> <value>`, e.g. `petcli config movement ground`.");
+    println!("Stored in {}", config::path_for_display());
+}
+
+/// Print a single setting's current value, e.g. `speed = 1.0`.
+pub fn show_config_key(cfg: &Config, key: &str) -> Result<()> {
+    let value = match key.trim().to_ascii_lowercase().as_str() {
+        "speed" => fmt_speed(cfg.pets.speed),
+        "movement" => cfg.pets.movement.as_str().to_string(),
+        "size" => cfg.pets.size.to_string(),
+        "depth" => cfg.pets.depth.to_string(),
+        other => bail!("{}", unknown_key(other)),
+    };
+    println!("{} = {}", key.trim().to_ascii_lowercase(), value);
+    Ok(())
+}
+
+/// Validate `value` and apply it to `cfg.pets`. Bails without touching `cfg`
+/// when the key is unknown or the value is out of range, so the caller only
+/// ever saves a config it fully validated.
+pub fn set_config(cfg: &mut Config, key: &str, value: &str) -> Result<()> {
+    match key.trim().to_ascii_lowercase().as_str() {
+        "speed" => match value.trim().parse::<f32>() {
+            Ok(v) if config::SPEED_RANGE.contains(&v) => {
+                cfg.pets.speed = v;
+                println!("speed set to {}", fmt_speed(v));
+            }
+            _ => bail!(
+                "speed must be a number between {} and {} (got \"{value}\")",
+                fmt_speed(*config::SPEED_RANGE.start()),
+                fmt_speed(*config::SPEED_RANGE.end()),
+            ),
+        },
+
+        "movement" => match Movement::parse(value) {
+            Some(m) => {
+                cfg.pets.movement = m;
+                println!("movement set to {}", m.as_str());
+            }
+            None => bail!("movement must be `free` or `ground` (got \"{value}\")"),
+        },
+
+        "size" => match value.trim().parse::<u16>() {
+            Ok(v) if config::SIZE_RANGE.contains(&v) => {
+                cfg.pets.size = v;
+                println!("size set to {v}");
+            }
+            _ => bail!(
+                "size must be a whole number between {} and {} (got \"{value}\")",
+                config::SIZE_RANGE.start(),
+                config::SIZE_RANGE.end(),
+            ),
+        },
+
+        "depth" => match value.trim().parse::<u16>() {
+            Ok(v) if config::DEPTH_RANGE.contains(&v) => {
+                cfg.pets.depth = v;
+                println!("depth set to {v}");
+            }
+            _ => bail!(
+                "depth must be a whole number between {} and {} (got \"{value}\")",
+                config::DEPTH_RANGE.start(),
+                config::DEPTH_RANGE.end(),
+            ),
+        },
+
+        other => bail!("{}", unknown_key(other)),
+    }
+    Ok(())
+}
+
 /// Print all 493 Pokemon in a compact table.
 pub fn list_pokemon() {
     let gen_ranges = [
@@ -144,6 +246,20 @@ pub fn list_pokemon() {
 }
 
 // ── Internal ──────────────────────────────────────────────────────────────────
+
+/// Speeds always read as decimals: `1` would look like a count, `1.0` reads as
+/// a multiplier. Fractions keep their own precision (`1.25` stays `1.25`).
+fn fmt_speed(speed: f32) -> String {
+    if speed.fract() == 0.0 {
+        format!("{speed:.1}")
+    } else {
+        format!("{speed}")
+    }
+}
+
+fn unknown_key(key: &str) -> String {
+    format!("unknown setting `{key}` — valid keys are `speed`, `movement`, `size`, `depth`")
+}
 
 fn pokemon_name(species_id: u16) -> &'static str {
     POKEMON.iter()

@@ -29,6 +29,13 @@ pub enum Commands {
     },
     /// Show all Pokemon currently in your party (with slot numbers)
     Status,
+    /// Show or change settings (speed, movement, size)
+    Config {
+        /// Setting name: speed | movement | size (omit to show all)
+        key: Option<String>,
+        /// New value (omit to show just that setting)
+        value: Option<String>,
+    },
     /// Add another Pokemon by name or number (up to 6 walk at once);
     /// with no argument, opens the interactive picker
     Add {

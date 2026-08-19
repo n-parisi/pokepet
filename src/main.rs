@@ -3,6 +3,7 @@ use clap::Parser;
 
 use petcli::{
     cli::{commands, Cli, Commands},
+    config,
     renderer::{self, RendererKind},
     state::persist,
     tui::{daemon, picker, run},
@@ -75,6 +76,22 @@ async fn main() -> Result<()> {
 
         Some(Commands::Status) => {
             commands::status(&party);
+        }
+
+        Some(Commands::Config { key, value }) => {
+            let mut cfg = config::load();
+            match (key, value) {
+                // Bare `petcli config` → show every setting
+                (None, _) => commands::show_config(&cfg),
+                // `petcli config speed` → show just that one
+                (Some(key), None) => commands::show_config_key(&cfg, &key)?,
+                // `petcli config speed 0.5` → validate, save, apply live
+                (Some(key), Some(value)) => {
+                    commands::set_config(&mut cfg, &key, &value)?;
+                    config::save(&cfg)?;
+                    run::restart_if_running(&party, renderer_kind).await?;
+                }
+            }
         }
 
         Some(Commands::Stop) => {

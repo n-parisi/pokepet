@@ -13,7 +13,9 @@ use rand::{rngs::SmallRng, SeedableRng};
 
 use crate::{
     animation::walk::Walker,
+    config::{self, PetsConfig},
     renderer::{
+        self,
         iterm2::{self, Iterm2Frames},
         kitty::{self, image_id, KittyRenderer},
         tmux,
@@ -53,6 +55,9 @@ struct PetActor {
     frame_idx: usize,
     /// Kitty placement id — one per pet, so pets erase independently.
     placement: u32,
+    /// Cell footprint, needed to erase the right region.
+    sprite_cols: u16,
+    sprite_rows: u16,
     /// Frame counts per animation, for the frame cursor.
     idle_frames: usize,
     walk_frames: usize,
@@ -72,6 +77,7 @@ impl PetActor {
         rows: u16,
         sprite_cols: u16,
         sprite_rows: u16,
+        pets: &PetsConfig,
         rng: &mut SmallRng,
         renderer_kind: RendererKind,
         kitty: &mut KittyRenderer,
@@ -80,7 +86,9 @@ impl PetActor {
         let sheet = sprite::load_sheet(species_id, shiny).await.ok();
 
         let uframes = if renderer_kind == RendererKind::Unicode {
-            sheet.as_ref().map(UnicodeFrames::prerender)
+            sheet
+                .as_ref()
+                .map(|s| UnicodeFrames::prerender(s, sprite_cols, sprite_rows))
         } else {
             None
         };
@@ -117,7 +125,16 @@ impl PetActor {
         }
 
         // Stagger starting positions so they don't all stack up
-        let walker = Walker::new(cols, rows, sprite_cols, sprite_rows, rng);
+        let walker = Walker::new(
+            cols,
+            rows,
+            sprite_cols,
+            sprite_rows,
+            pets.movement,
+            pets.speed,
+            pets.depth,
+            rng,
+        );
 
         Self {
             species_id,
@@ -125,6 +142,8 @@ impl PetActor {
             walker,
             frame_idx: 0,
             placement,
+            sprite_cols,
+            sprite_rows,
             idle_frames,
             walk_frames,
             uframes,
@@ -147,7 +166,9 @@ impl PetActor {
             RendererKind::Kitty => { let _ = kitty.clear(self.placement, out); }
             RendererKind::Unicode => {
                 if let (Some(pc), Some(pr)) = (self.prev_col, self.prev_row) {
-                    let _ = unicode::clear_frame(out, pc, pr);
+                    let _ = unicode::clear_frame_sized(
+                        out, pc, pr, self.sprite_cols, self.sprite_rows,
+                    );
                 }
             }
             RendererKind::Iterm2 => {
@@ -230,14 +251,18 @@ pub async fn run(renderer_kind: RendererKind) -> Result<()> {
         return Ok(());
     }
 
+    let pets = config::load().pets;
+
+    // Sprite size comes from config; height is derived from the terminal's cell
+    // aspect so a square sprite still looks square. iTerm2 keeps its own fixed
+    // footprint because that renderer encodes size into the image itself.
     let (sprite_cols, sprite_rows) = match renderer_kind {
-        RendererKind::Kitty   => (kitty::SPRITE_COLS, kitty::SPRITE_ROWS),
-        RendererKind::Iterm2  => (iterm2::SPRITE_COLS, iterm2::SPRITE_ROWS),
-        RendererKind::Unicode => (unicode::SPRITE_COLS, unicode::SPRITE_ROWS),
+        RendererKind::Iterm2 => (iterm2::SPRITE_COLS, iterm2::SPRITE_ROWS),
+        _ => renderer::sprite_cells(pets.size),
     };
 
     let mut rng = SmallRng::from_entropy();
-    let mut kitty = KittyRenderer::new();
+    let mut kitty = KittyRenderer::new(sprite_cols, sprite_rows);
 
     // Build one actor per alive pet
     let mut actors: Vec<PetActor> = Vec::with_capacity(alive.len());
@@ -247,6 +272,7 @@ pub async fn run(renderer_kind: RendererKind) -> Result<()> {
             i as u32 + 1, // placement ids must be >= 1
             cols, rows,
             sprite_cols, sprite_rows,
+            &pets,
             &mut rng,
             renderer_kind,
             &mut kitty,
@@ -396,9 +422,12 @@ struct UnicodeFrames {
 }
 
 impl UnicodeFrames {
-    fn prerender(sheet: &SpriteSheet) -> Self {
+    fn prerender(sheet: &SpriteSheet, cols: u16, rows: u16) -> Self {
         let r = |frames: &[DecodedFrame], flip: bool| -> Vec<RenderedFrame> {
-            frames.iter().map(|f| unicode::render_frame(&f.pixels, flip)).collect()
+            frames
+                .iter()
+                .map(|f| unicode::render_frame_sized(&f.pixels, cols, rows, flip))
+                .collect()
         };
         Self {
             idle:      r(sheet.idle_frames(), false),

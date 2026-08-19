@@ -34,19 +34,19 @@ const CHUNK_SIZE: usize = 4096;
 /// Sprites are uploaded at their native 48×48; the cell footprint below does
 /// the scaling.
 const TARGET_PX: u32 = 48;
-/// Cell footprint of one sprite. The terminal scales the image to fit, so this
-/// is what decides how big a Pokemon looks and how much room it has to walk.
-pub const SPRITE_COLS: u16 = 6;
-pub const SPRITE_ROWS: u16 = 3;
 /// Frames per animation that fit in an image id (4 bits). Real sprites are 2–8.
 pub const MAX_FRAMES: usize = 16;
 
 /// The Unicode placeholder character and the combining marks that tell the
-/// terminal which row/column of the image a given cell shows. Only
-/// `SPRITE_COLS` of them are ever needed.
+/// terminal which row/column of the image a given cell shows. One mark per
+/// sprite row and column, so this bounds the configurable sprite size.
 const PLACEHOLDER: char = '\u{10EEEE}';
-const DIACRITICS: [char; 8] = [
-    '\u{0305}', '\u{030D}', '\u{030E}', '\u{0310}', '\u{0312}', '\u{033D}', '\u{033E}', '\u{033F}',
+const DIACRITICS: [char; 40] = [
+    '\u{0305}', '\u{030d}', '\u{030e}', '\u{0310}', '\u{0312}', '\u{033d}', '\u{033e}', '\u{033f}',
+    '\u{0346}', '\u{034a}', '\u{034b}', '\u{034c}', '\u{0350}', '\u{0351}', '\u{0352}', '\u{0357}',
+    '\u{035b}', '\u{0363}', '\u{0364}', '\u{0365}', '\u{0366}', '\u{0367}', '\u{0368}', '\u{0369}',
+    '\u{036a}', '\u{036b}', '\u{036c}', '\u{036d}', '\u{036e}', '\u{036f}', '\u{0483}', '\u{0484}',
+    '\u{0485}', '\u{0486}', '\u{0487}', '\u{0592}', '\u{0593}', '\u{0594}', '\u{0595}', '\u{0597}',
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,6 +68,9 @@ pub struct KittyRenderer {
     mode: Mode,
     /// Wrap graphics commands in tmux's DCS passthrough.
     wrap: bool,
+    /// Cell footprint of one sprite: what the terminal scales the image into.
+    cols: u16,
+    rows: u16,
     uploaded: HashSet<u32>,
     /// placement id → what is currently on screen for that placement
     placed: HashMap<u32, Placed>,
@@ -77,25 +80,33 @@ pub struct KittyRenderer {
 
 impl KittyRenderer {
     /// Pick the placement strategy from the environment.
-    pub fn new() -> Self {
+    pub fn new(cols: u16, rows: u16) -> Self {
         let in_tmux = tmux::inside_tmux();
         Self::with_mode(
             if in_tmux { Mode::Placeholder } else { Mode::Direct },
             in_tmux,
+            cols,
+            rows,
         )
     }
 
-    pub fn with_mode(mode: Mode, wrap: bool) -> Self {
-        debug_assert!(SPRITE_COLS as usize <= DIACRITICS.len());
-        debug_assert!(SPRITE_ROWS as usize <= DIACRITICS.len());
+    pub fn with_mode(mode: Mode, wrap: bool, cols: u16, rows: u16) -> Self {
+        let limit = DIACRITICS.len() as u16;
         Self {
             mode,
             wrap,
+            cols: cols.clamp(1, limit),
+            rows: rows.clamp(1, limit),
             uploaded: HashSet::new(),
             placed: HashMap::new(),
             seq: Vec::with_capacity(CHUNK_SIZE + 64),
             cells: String::with_capacity(64),
         }
+    }
+
+    /// Cell footprint of one sprite, for callers that need to lay out around it.
+    pub fn footprint(&self) -> (u16, u16) {
+        (self.cols, self.rows)
     }
 
     /// Transmit one frame as image `image_id` (RGBA, direct payload). No-op if
@@ -132,11 +143,10 @@ impl KittyRenderer {
 
         // Placeholder cells need a virtual placement to refer to.
         if self.mode == Mode::Placeholder {
+            let (c, r) = (self.cols, self.rows);
             self.gfx(
                 out,
-                &format!(
-                    "a=p,U=1,i={image_id},c={SPRITE_COLS},r={SPRITE_ROWS},q=2"
-                ),
+                &format!("a=p,U=1,i={image_id},c={c},r={r},q=2"),
                 &[],
             )?;
         }
@@ -170,17 +180,16 @@ impl KittyRenderer {
                 }
                 // Plain CUP: tmux, if any, must see this itself.
                 write!(out, "\x1b[{};{}H", row + 1, col + 1)?;
+                let (c, r) = (self.cols, self.rows);
                 self.gfx(
                     out,
-                    &format!(
-                        "a=p,i={image_id},p={placement},c={SPRITE_COLS},r={SPRITE_ROWS},C=1,q=2"
-                    ),
+                    &format!("a=p,i={image_id},p={placement},c={c},r={r},C=1,q=2"),
                     &[],
                 )?;
             }
             Mode::Placeholder => {
                 if let Some(prev) = prev.filter(|p| (p.col, p.row) != (col, row)) {
-                    blank_region(out, prev.col, prev.row)?;
+                    self.blank_region(out, prev.col, prev.row)?;
                 }
                 self.write_placeholder_cells(out, image_id, col, row)?;
             }
@@ -197,7 +206,7 @@ impl KittyRenderer {
         };
         match self.mode {
             Mode::Direct => self.delete_placement(out, prev.image_id, placement)?,
-            Mode::Placeholder => blank_region(out, prev.col, prev.row)?,
+            Mode::Placeholder => self.blank_region(out, prev.col, prev.row)?,
         }
         Ok(())
     }
@@ -242,9 +251,9 @@ impl KittyRenderer {
             (image_id >> 8) & 0xFF,
             image_id & 0xFF,
         );
-        for y in 0..SPRITE_ROWS {
+        for y in 0..self.rows {
             self.cells.clear();
-            for x in 0..SPRITE_COLS {
+            for x in 0..self.cols {
                 self.cells.push(PLACEHOLDER);
                 self.cells.push(DIACRITICS[y as usize]);
                 self.cells.push(DIACRITICS[x as usize]);
@@ -259,6 +268,18 @@ impl KittyRenderer {
                 b,
                 self.cells
             )?;
+        }
+        Ok(())
+    }
+
+    /// Overwrite a sprite's cell footprint with spaces (placeholder mode only —
+    /// there is no placement to withdraw, the cells *are* the placement).
+    fn blank_region(&self, out: &mut impl Write, col: u16, row: u16) -> Result<()> {
+        for y in 0..self.rows {
+            write!(out, "\x1b[{};{}H", row + y + 1, col + 1)?;
+            for _ in 0..self.cols {
+                out.write_all(b" ")?;
+            }
         }
         Ok(())
     }
@@ -283,23 +304,7 @@ impl KittyRenderer {
     }
 }
 
-impl Default for KittyRenderer {
-    fn default() -> Self {
-        Self::new()
-    }
-}
 
-/// Overwrite a sprite's cell footprint with spaces (placeholder mode only —
-/// there is no placement to withdraw, the cells *are* the placement).
-fn blank_region(out: &mut impl Write, col: u16, row: u16) -> Result<()> {
-    for y in 0..SPRITE_ROWS {
-        write!(out, "\x1b[{};{}H", row + y + 1, col + 1)?;
-        for _ in 0..SPRITE_COLS {
-            out.write_all(b" ")?;
-        }
-    }
-    Ok(())
-}
 
 fn prepare_frame(img: &RgbaImage, flip: bool) -> RgbaImage {
     let scaled = if img.width() == TARGET_PX && img.height() == TARGET_PX {

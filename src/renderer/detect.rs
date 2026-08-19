@@ -150,7 +150,7 @@ fn read_reply(tty: &mut std::fs::File) -> bool {
                 if da_at.is_none() && da_reply(&buf) {
                     da_at = Some(Instant::now());
                 }
-                if da_at.is_some() && graphics_ok(&buf) {
+                if da_at.is_some() && graphics_reply_complete(&buf) {
                     break;
                 }
             }
@@ -165,7 +165,29 @@ fn read_reply(tty: &mut std::fs::File) -> bool {
         }
     }
 
+    // The graphics reply ends `;OK ESC \`. Breaking on the `;OK` alone leaves
+    // the two terminator bytes in flight, and they surface in the shell a
+    // moment later as stray input. Swallow whatever is still coming.
+    drain(tty, Duration::from_millis(60));
+
     graphics_ok(&buf)
+}
+
+#[cfg(unix)]
+fn drain(tty: &mut std::fs::File, window: Duration) {
+    let until = Instant::now() + window;
+    let mut chunk = [0u8; 64];
+    while Instant::now() < until {
+        match tty.read(&mut chunk) {
+            Ok(n) if n > 0 => {}
+            _ => std::thread::sleep(Duration::from_millis(5)),
+        }
+    }
+}
+
+/// The full reply, terminator included: `ESC _ G … ;OK ESC \`.
+fn graphics_reply_complete(buf: &[u8]) -> bool {
+    contains(buf, b"\x1b_G") && contains(buf, b";OK\x1b\\")
 }
 
 fn graphics_ok(buf: &[u8]) -> bool {
