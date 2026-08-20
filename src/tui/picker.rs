@@ -168,9 +168,8 @@ impl PickerState {
             .map(|p| p.species_id)
             .collect();
 
-        // The preview panel is roomy, so it gets a bigger sprite than the pets
-        // walking around the terminal.
-        let (preview_cols, preview_rows) = crate::renderer::sprite_cells(16);
+        // Sprite scaling and placement both need the terminal's cell size.
+        let cell = crate::renderer::cell_pixels().unwrap_or((8, 16));
 
         let mut s = Self {
             filtered: Vec::new(),
@@ -182,7 +181,7 @@ impl PickerState {
             sprite: SpriteCache::new(),
             sprite_tx: tx,
             sprite_rx: rx,
-            kitty: KittyRenderer::new(preview_cols, preview_rows),
+            kitty: KittyRenderer::new(cell),
             party_ids,
             added: None,
         };
@@ -351,7 +350,8 @@ pub async fn run(party: &mut Party, renderer_kind: RendererKind) -> Result<()> {
                     }
                 }
                 Event::Resize(_, _) => {
-                    state.kitty.on_resize();
+                    let cell = crate::renderer::cell_pixels().unwrap_or((8, 16));
+                    state.kitty.on_resize(cell);
                 }
                 _ => {}
             }
@@ -609,9 +609,6 @@ fn render_sprite_preview(
     match renderer_kind {
         RendererKind::Kitty => {
             use crate::renderer::kitty;
-            let (sprite_cols, sprite_rows) = state.kitty.footprint();
-            let col = inner_x + inner_w.saturating_sub(sprite_cols) / 2;
-            let row = inner_y + inner_h.saturating_sub(sprite_rows) / 2;
 
             let frames = sheet.idle_frames();
             if !frames.is_empty() {
@@ -619,12 +616,30 @@ fn render_sprite_preview(
                 // frame, swapped under a single placement id (kept clear of the
                 // party's 1..=6 so a running daemon's pets are never disturbed).
                 const PREVIEW_PLACEMENT: u32 = 99;
+                const PREVIEW_COLS: u16 = 16;
                 let n = frames.len().min(kitty::MAX_FRAMES);
                 let i = frame_idx % n;
                 let id = image_id(sheet.species_id, sheet.shiny, false, false, i);
+                let scale = state.kitty.integer_scale(sheet.pixel_size(), PREVIEW_COLS);
                 let mut out = io::stdout();
-                let _ = state.kitty.upload(id, &frames[i], false, &mut out);
-                let _ = state.kitty.place(PREVIEW_PLACEMENT, id, col, row, &mut out);
+                if let Ok((cols, rows)) = state.kitty.upload(id, &frames[i], false, scale, &mut out)
+                {
+                    let col = inner_x + inner_w.saturating_sub(cols) / 2;
+                    let row = inner_y + inner_h.saturating_sub(rows) / 2;
+                    let _ = state.kitty.place(
+                        PREVIEW_PLACEMENT,
+                        kitty::Placement {
+                            image_id: id,
+                            cols,
+                            rows,
+                            col,
+                            row,
+                            x_px: 0,
+                            y_px: 0,
+                        },
+                        &mut out,
+                    );
+                }
             }
         }
         RendererKind::Iterm2 => {

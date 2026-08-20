@@ -106,6 +106,20 @@ pub const POKEMON: &[(u16, &str)] = &[
     (492,"Shaymin"),(493,"Arceus"),
 ];
 
+/// Canonical name for a species, or `None` outside Gen 1–4.
+///
+/// This is the table sprite lookups must use: it covers all 493, whereas
+/// `species::name` is backed by the game-sim data file that only carries Gen 1.
+/// Asking that one for #157 returns the string "#157", which silently turned
+/// every Gen 2–4 sprite URL into a 404 and dropped those species onto the
+/// PokeAPI fallback — a different art style, facing the other way.
+pub fn name_of(id: u16) -> Option<&'static str> {
+    POKEMON
+        .iter()
+        .find(|(species_id, _)| *species_id == id)
+        .map(|(_, name)| *name)
+}
+
 pub fn gen_of(id: u16) -> u8 {
     match id {
         1..=151   => 1,

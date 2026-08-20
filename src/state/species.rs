@@ -30,11 +30,20 @@ pub fn db() -> &'static HashMap<u16, Species> {
     })
 }
 
+/// Display name for a species.
+///
+/// `species.json` only carries Gen 1, since it exists for the game-sim data
+/// (egg cycles, evolution). Names for Gen 2–4 come from the pokedex table, so
+/// a Typhlosion reads as "Typhlosion" and not "#157".
 pub fn name(species_id: u16) -> String {
-    db()
-        .get(&species_id)
-        .map(|s| s.name.clone())
-        .unwrap_or_else(|| format!("#{}", species_id))
+    if let Some(species) = db().get(&species_id) {
+        return species.name.clone();
+    }
+    super::pokedex::POKEMON
+        .iter()
+        .find(|(id, _)| *id == species_id)
+        .map(|(_, name)| (*name).to_string())
+        .unwrap_or_else(|| format!("#{species_id}"))
 }
 
 pub fn get(species_id: u16) -> Option<&'static Species> {

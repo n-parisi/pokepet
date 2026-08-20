@@ -17,9 +17,24 @@ pub fn state_path() -> Result<PathBuf> {
     Ok(data_dir()?.join("state.json"))
 }
 
+/// Bumped whenever the sprite pipeline changes what it stores or where it
+/// stores it. A cache written by an older build is discarded rather than
+/// trusted: v1 caches were poisoned with fallback artwork for every Gen 2–4
+/// species, and nothing would ever have re-fetched them.
+const SPRITE_CACHE_VERSION: &str = "2";
+
 pub fn sprite_dir() -> Result<PathBuf> {
     let dir = data_dir()?.join("sprites");
+    let marker = dir.join("CACHE_VERSION");
+    let current = std::fs::read_to_string(&marker).unwrap_or_default();
+
+    if dir.exists() && current.trim() != SPRITE_CACHE_VERSION {
+        let _ = std::fs::remove_dir_all(&dir);
+    }
     std::fs::create_dir_all(&dir)?;
+    if current.trim() != SPRITE_CACHE_VERSION {
+        let _ = std::fs::write(&marker, SPRITE_CACHE_VERSION);
+    }
     Ok(dir)
 }
 

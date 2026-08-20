@@ -13,39 +13,35 @@ pub enum RendererKind {
     Unicode,
 }
 
-/// Height/width ratio of one terminal cell, from the pixel dimensions the
-/// kernel reports for the tty. Cells are taller than they are wide, so this is
-/// what turns a requested sprite *width* into a square-looking sprite.
-/// Falls back to 2.0, which is typical, when the terminal reports no pixel size.
-pub fn cell_aspect() -> f32 {
-    const FALLBACK: f32 = 2.0;
+/// Pixel size of one terminal cell, as reported for the tty. `None` when the
+/// terminal does not report a pixel size, which rules out pixel-exact scaling.
+pub fn cell_pixels() -> Option<(u16, u16)> {
     #[cfg(unix)]
     {
-        if let Some((cw, ch)) = cell_pixels() {
-            if cw > 0.0 && ch > 0.0 {
-                return (ch / cw).clamp(1.0, 4.0);
-            }
+        use std::os::fd::AsRawFd;
+
+        let tty = std::fs::File::open("/dev/tty").ok()?;
+        let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
+        if unsafe { libc::ioctl(tty.as_raw_fd(), libc::TIOCGWINSZ, &mut ws) } != 0 {
+            return None;
         }
+        if ws.ws_col == 0 || ws.ws_row == 0 || ws.ws_xpixel == 0 || ws.ws_ypixel == 0 {
+            return None;
+        }
+        return Some((ws.ws_xpixel / ws.ws_col, ws.ws_ypixel / ws.ws_row));
     }
-    FALLBACK
+    #[cfg(not(unix))]
+    None
 }
 
-#[cfg(unix)]
-fn cell_pixels() -> Option<(f32, f32)> {
-    use std::os::fd::AsRawFd;
-
-    let tty = std::fs::File::open("/dev/tty").ok()?;
-    let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
-    if unsafe { libc::ioctl(tty.as_raw_fd(), libc::TIOCGWINSZ, &mut ws) } != 0 {
-        return None;
+/// Height/width ratio of one terminal cell. Cells are taller than they are
+/// wide, so this is what turns a requested sprite *width* into a square-looking
+/// sprite. Falls back to 2.0, which is typical, when the terminal is silent.
+pub fn cell_aspect() -> f32 {
+    match cell_pixels() {
+        Some((w, h)) if w > 0 => (f32::from(h) / f32::from(w)).clamp(1.0, 4.0),
+        _ => 2.0,
     }
-    if ws.ws_col == 0 || ws.ws_row == 0 || ws.ws_xpixel == 0 || ws.ws_ypixel == 0 {
-        return None;
-    }
-    Some((
-        f32::from(ws.ws_xpixel) / f32::from(ws.ws_col),
-        f32::from(ws.ws_ypixel) / f32::from(ws.ws_row),
-    ))
 }
 
 /// Cell footprint for a sprite of `width` columns, kept square via the cell

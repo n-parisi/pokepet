@@ -26,7 +26,10 @@ use crate::{
     state::{party::Party, persist, pet::PetStatus},
 };
 
-const FRAME_MS: u64 = 125; // 8 fps
+/// 20 fps. The walk cycle is driven by distance, not by this, so a higher rate
+/// buys smoother motion and quicker recovery when output scrolls a sprite away
+/// — not faster-moving legs.
+const FRAME_MS: u64 = 50;
 
 static RUNNING: AtomicBool = AtomicBool::new(true);
 
@@ -56,6 +59,8 @@ struct PetActor {
     frames: FrameCursor,
     /// Kitty placement id — one per pet, so pets erase independently.
     placement: u32,
+    /// Which way this pet's artwork faces before mirroring.
+    faces_right: bool,
     /// Cell footprint, needed to erase the right region.
     sprite_cols: u16,
     sprite_rows: u16,
@@ -103,23 +108,34 @@ impl PetActor {
 
         let mut idle_frames = 0;
         let mut walk_frames = 0;
+        // Footprint starts from the configured width; for Kitty it is replaced
+        // by whatever the pixel-exact upload actually occupies.
+        let (mut sprite_cols, mut sprite_rows) = (sprite_cols, sprite_rows);
 
         if let Some(s) = &sheet {
             idle_frames = s.idle_frames().len().min(kitty::MAX_FRAMES);
             walk_frames = s.walk_frames().len().min(kitty::MAX_FRAMES);
 
-            // The protocol's own animation (a=f/a=a) is not implemented by
-            // every terminal — Ghostty silently discards it — so each frame is
-            // uploaded as a still image and swapped by `draw` instead.
+            // Each frame is uploaded as its own still image: the protocol's
+            // animation (a=f/a=a) is not implemented everywhere, and driving
+            // frames ourselves is what lets the walk cycle follow distance.
+            // Scaling is a whole-number nearest-neighbour blow-up of the
+            // original pixel art — anything else visibly mushes it.
             if renderer_kind == RendererKind::Kitty {
+                let scale = kitty.integer_scale(s.pixel_size(), pets.size);
                 for &is_walk in &[false, true] {
                     let frames = if is_walk { s.walk_frames() } else { s.idle_frames() };
                     for &flip in &[false, true] {
                         for (i, frame) in frames.iter().take(kitty::MAX_FRAMES).enumerate() {
-                            let _ = kitty.upload(
+                            if let Ok((c, r)) = kitty.upload(
                                 image_id(s.species_id, s.shiny, is_walk, flip, i),
-                                frame, flip, out,
-                            );
+                                frame,
+                                flip,
+                                scale,
+                                out,
+                            ) {
+                                (sprite_cols, sprite_rows) = (c, r);
+                            }
                         }
                     }
                 }
@@ -146,6 +162,7 @@ impl PetActor {
             walker,
             frames: FrameCursor::default(),
             placement,
+            faces_right: sheet.as_ref().is_none_or(|s| s.faces_right),
             sprite_cols,
             sprite_rows,
             idle_frames,
@@ -198,16 +215,32 @@ impl PetActor {
         }
     }
 
+    /// Sub-cell pixel offset of this pet's position, so motion is finer than a
+    /// character cell. Whole-cell steps are what made walking look like
+    /// teleporting.
+    fn sub_cell_offset(&self, cell: (u16, u16)) -> (u16, u16) {
+        let frac = |v: f32, size: u16| -> u16 {
+            let f = (v - v.floor()) * f32::from(size);
+            (f.round() as u16).min(size.saturating_sub(1))
+        };
+        (
+            frac(self.walker.x, cell.0),
+            frac(self.walker.y, cell.1),
+        )
+    }
+
     fn draw(
         &mut self,
         out: &mut impl Write,
         renderer_kind: RendererKind,
         kitty: &mut KittyRenderer,
+        cell: (u16, u16),
     ) {
         let col     = self.walker.col();
         let row     = self.walker.row();
         let is_walk = self.walker.is_walking();
-        let flip    = self.walker.facing_left();
+        // Mirror only when the artwork faces the wrong way for our heading.
+        let flip    = self.walker.facing_left() == self.faces_right;
 
         let frame = self.frame_idx();
 
@@ -226,9 +259,22 @@ impl PetActor {
             RendererKind::Kitty => {
                 let n = if is_walk { self.walk_frames } else { self.idle_frames };
                 if n > 0 {
-                    let id =
-                        image_id(self.species_id, self.shiny, is_walk, flip, frame % n);
-                    let _ = kitty.place(self.placement, id, col, row, out);
+                    let (x_px, y_px) = self.sub_cell_offset(cell);
+                    let _ = kitty.place(
+                        self.placement,
+                        kitty::Placement {
+                            image_id: image_id(
+                                self.species_id, self.shiny, is_walk, flip, frame % n,
+                            ),
+                            cols: self.sprite_cols,
+                            rows: self.sprite_rows,
+                            col,
+                            row,
+                            x_px,
+                            y_px,
+                        },
+                        out,
+                    );
                 }
             }
         }
@@ -271,9 +317,13 @@ pub async fn run(renderer_kind: RendererKind) -> Result<()> {
 
     let pets = config::load().pets;
 
-    // Sprite size comes from config; height is derived from the terminal's cell
-    // aspect so a square sprite still looks square. iTerm2 keeps its own fixed
-    // footprint because that renderer encodes size into the image itself.
+    // Cell pixel size drives both pixel-exact scaling and sub-cell motion.
+    // Without it (terminal reports nothing) we fall back to a plausible size:
+    // sprites then land on whole cells, which still works, just less smoothly.
+    let mut cell = renderer::cell_pixels().unwrap_or((8, 16));
+
+    // iTerm2 keeps its own fixed footprint because that renderer bakes size
+    // into the image; the others derive it from the configured width.
     let (sprite_cols, sprite_rows) = match renderer_kind {
         RendererKind::Iterm2 => (iterm2::SPRITE_COLS, iterm2::SPRITE_ROWS),
         _ => renderer::sprite_cells(pets.size),
@@ -298,7 +348,7 @@ pub async fn run(renderer_kind: RendererKind) -> Result<()> {
     ));
 
     let mut rng = SmallRng::from_entropy();
-    let mut kitty = KittyRenderer::new(sprite_cols, sprite_rows);
+    let mut kitty = KittyRenderer::new(cell);
 
     // Build one actor per alive pet
     let mut actors: Vec<PetActor> = Vec::with_capacity(alive.len());
@@ -344,7 +394,8 @@ pub async fn run(renderer_kind: RendererKind) -> Result<()> {
                 a.prev_row = None;
             }
             if renderer_kind == RendererKind::Kitty {
-                kitty.on_resize();
+                cell = renderer::cell_pixels().unwrap_or(cell);
+                kitty.on_resize(cell);
             }
         }
 
@@ -372,6 +423,21 @@ pub async fn run(renderer_kind: RendererKind) -> Result<()> {
             continue;
         }
 
+        // Motion trace: cell column plus the sub-cell pixel offset, which is
+        // what makes walking look continuous rather than stepped.
+        if ticks % 20 == 0 {
+            if let Some(a) = actors.first() {
+                let (x_px, _) = a.sub_cell_offset(cell);
+                debug_log(&format!(
+                    "motion: x={:.3} col={} x_px={x_px} walking={} frame={}",
+                    a.walker.x,
+                    a.walker.col(),
+                    a.walker.is_walking(),
+                    a.frame_idx(),
+                ));
+            }
+        }
+
         // Follow the prompt, if we are anchored to it. Twice a second is plenty
         // and costs one small file read.
         if ticks % 4 == 0 {
@@ -392,13 +458,20 @@ pub async fn run(renderer_kind: RendererKind) -> Result<()> {
 
         save_cursor(&mut out)?;
 
+        // Clearing the screen wipes the terminal's image store, and we cannot
+        // read the resulting ENOENT from a background process. Re-sending one
+        // image per frame repopulates everything within about a second.
+        if renderer_kind == RendererKind::Kitty {
+            let _ = kitty.refresh_next(&mut out);
+        }
+
         // Erase all previous positions first (avoids partial overdraw)
         for a in &mut actors {
             a.erase(&mut out, renderer_kind, &mut kitty);
         }
         // Draw all at new positions
         for a in &mut actors {
-            a.draw(&mut out, renderer_kind, &mut kitty);
+            a.draw(&mut out, renderer_kind, &mut kitty, cell);
         }
 
         restore_cursor(&mut out)?;

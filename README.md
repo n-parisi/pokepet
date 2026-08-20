@@ -15,7 +15,9 @@ petcli stop       # remove all pets
 
 | Feature | Detail |
 |---|---|
-| Animated sprites | Idle + walk GIFs at 8fps, 48×48px source, animated by the app itself |
+| Animated sprites | Idle + walk GIFs from 32×32 pixel art, animated by the app itself |
+| Pixel-exact | Integer nearest-neighbour scaling, drawn 1:1 — the terminal never resamples |
+| Smooth motion | Sub-cell pixel offsets, so pets glide instead of hopping cell to cell |
 | Two renderers | Kitty graphics protocol (pixel-perfect) · Unicode half-blocks (universal fallback) |
 | Full Gen 1–4 | 493 Pokemon via the vscode-pokemon sprite pack, shiny included |
 | Gen 5+ fallback | PokeAPI animated sprites (Gen 5 Black/White) · static PNG otherwise |
@@ -226,7 +228,10 @@ above the text and cost it nothing.
 
 ## Sprite sources
 
-Sprites are fetched on first use and cached in `~/.local/share/petcli/sprites/`.
+Sprites are fetched on first use and cached under `sprites/` in the data
+directory, alongside a `CACHE_VERSION` marker: a cache written by an older
+build is discarded rather than trusted, because nothing would ever re-fetch a
+wrong sprite once it was on disk.
 
 | Generation | Source |
 |---|---|
@@ -237,24 +242,60 @@ Sprites are fetched on first use and cached in `~/.local/share/petcli/sprites/`.
 Walk frames play while a pet is moving; the idle animation plays during the
 breathers it takes between walks.
 
+Folder names in the pack come from the pokedex table, never from the game-sim
+data file — that one only carries Gen 1, and asking it for #157 yields the
+*string* `"#157"`, which turned every Gen 2–4 URL into a 404 and silently
+served PokeAPI's Black/White artwork instead. Sixteen species also need an
+explicit mapping, because the pack disambiguates forms (`nidoran_female`,
+`burmy_plant`, `shellos_west`) and spells two in camelCase (`mimeJr`,
+`porygonZ`).
+
+Which source a sprite came from decides which way it faces: the pack draws
+Pokemon facing right, PokeAPI's face left, so the mirror is applied against the
+artwork's own orientation rather than a fixed assumption.
+
+### How a sprite reaches the screen
+
+These are 32×32 pixel-art GIFs (a few legendaries are 64×64). Anything other
+than whole-number scaling ruins them, so:
+
+1. The GIF frame is scaled by an **integer factor**, nearest-neighbour — with
+   16×34px cells and `size = 12`, a 32px sprite goes up 6× to 192px.
+2. It is PNG-encoded and transmitted once per image id.
+3. It is placed **without** the `c`/`r` cell-box keys, so the terminal draws it
+   at exactly one image pixel per screen pixel and never resamples.
+4. Position is a cell plus a sub-cell pixel offset (`X=`/`Y=`), so pets glide
+   instead of hopping a whole character cell at a time.
+
+The previous pipeline resized every frame to 48px and let the terminal fit that
+into the cell box: two non-integer resamples (1.5× then ~3.3×), which is what
+made the artwork look soft and lumpy.
+
+**Why not the protocol's own animation?** Kitty can play a GIF for us, but its
+animation runs on the terminal's clock. The walk cycle here advances with
+distance walked, which is what stops a slow pet from flailing in place, and that
+needs frame-by-frame control. Uploading each frame as a still image also works
+on terminals that implement only the base protocol, Ghostty included.
+
 ---
 
 ## Known gaps
 
 **Gen 5–9 walk animation** — The vscode-pokemon pack only covers Gen 1–4. PokeAPI has animated sprites for Gen 5 but only a single-direction loop, not a walk/idle split. Gen 6+ have no animation at all in any freely-licensed pack.
 
-**Protocol-level animation is unused** — Kitty's own animation (`a=f` frame
-transmission, `a=a` playback) is not implemented everywhere: Ghostty 1.3.1
-discards both without a reply. Every frame is uploaded as its own image and the
-placement is swapped each tick instead, which works on any terminal that
-implements the base protocol at the cost of some image store per pet.
-
 **Sprites overwrite text under tmux** — see *Why tmux needs a different
 placement strategy*. Outside tmux nothing is overwritten.
 
-**A few pack folder names do not resolve** — `mr-mime`, `nidoran♀`/`nidoran♂`
-and friends are named differently in the sprite pack, so they fall back to
-PokeAPI's Gen 5 animation instead of the Gen 1–4 walk cycle.
+**Clearing the screen drops the terminal's image store** — a placement made
+afterwards answers `ENOENT`. A background process cannot safely read replies
+from the tty, so instead one image is re-sent per frame on rotation: everything
+is back within about a second of a `clear`, at the cost of a small amount of
+steady escape traffic.
+
+**Scrolling still moves sprites** — placements are anchored to cells, so output
+scrolls them upward with the text. They are re-placed every frame at 20fps,
+which keeps them visible and roughly in place during a flood of output, but the
+protocol has no viewport-pinned placement to ask for.
 
 **No true fork** — The daemon is launched via `Command::new(current_exe())` with a hidden `--daemon` flag rather than `fork(2)`. An extra `petcli` process will appear in `ps` (Linux/macOS) or Task Manager (Windows).
 

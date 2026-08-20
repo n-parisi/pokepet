@@ -1,39 +1,41 @@
 //! Kitty graphics protocol renderer.
 //!
-//! Two things about this protocol matter more than the protocol itself.
+//! Four things about this protocol shape the code more than the protocol does.
 //!
-//! **Animation is driven from here.** The protocol's own animation support
-//! (`a=f` frame transmission, `a=a` playback) is not universally implemented:
-//! Ghostty 1.3.1 answers `OK` to `a=t`/`a=p`/`a=d` but discards `a=f` and `a=a`
-//! without even an error reply. So every GIF frame is uploaded as its own still
-//! image and the placement is swapped each tick — two short escape sequences
-//! per pet per frame, and it works on every terminal that implements the base
-//! protocol, kitty included.
+//! **Animation is driven from here.** The protocol's own animation (`a=f` frame
+//! transmission, `a=a` playback) is not universally implemented — Ghostty 1.3.1
+//! answers `OK` to `a=t`/`a=p`/`a=d` but discards `a=f` and `a=a` without even
+//! an error. Uploading each frame as its own still image is also what lets the
+//! walk cycle advance with distance walked rather than on a clock.
 //!
-//! **Placement differs inside a multiplexer.** Natively we position the cursor
-//! and place the image there: the sprite floats above the text, so erasing it
-//! is just withdrawing the placement and whatever you were reading underneath
-//! is untouched. Under tmux that breaks down — tmux defers syncing the real
-//! terminal's cursor, so by the time our passed-through placement reaches the
-//! terminal the cursor is wherever tmux last painted, and every pet lands in
-//! the same wrong spot. There we use Kitty's Unicode placeholders instead: the
-//! position is carried by ordinary text cells that tmux itself lays out, so it
-//! cannot drift. The cost is that those cells overwrite the pane's text.
+//! **Scaling has to be ours, and integral.** These sprites are 32×32 (some
+//! 64×64) pixel art. Resizing them to some intermediate size and then letting
+//! the terminal fit that into a cell box resamples twice, neither time by a
+//! whole number, which is what turns crisp pixel art into mush. Instead each
+//! frame is scaled by an integer factor with nearest-neighbour and placed
+//! *without* `c`/`r`, so the terminal draws it at exactly one image pixel per
+//! screen pixel.
+//!
+//! **Placement ids are per-image.** Re-placing over a placement id only
+//! replaces it when the image id is unchanged (verified against Ghostty), so a
+//! frame swap has to retire the old placement explicitly.
+//!
+//! **The image store is volatile.** Clearing the screen destroys uploaded
+//! images — a subsequent placement answers `ENOENT: image not found`. Since we
+//! cannot safely read replies from a background process, every frame re-sends
+//! one image on rotation, so a wiped terminal repopulates within about a second.
 
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
 
 use anyhow::Result;
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
-use image::{imageops, RgbaImage};
+use image::{codecs::png::PngEncoder, imageops, ExtendedColorType, ImageEncoder, RgbaImage};
 
 use crate::renderer::tmux;
 use crate::sprite::gif::DecodedFrame;
 
 const CHUNK_SIZE: usize = 4096;
-/// Sprites are uploaded at their native 48×48; the cell footprint below does
-/// the scaling.
-const TARGET_PX: u32 = 48;
 /// Frames per animation that fit in an image id (4 bits). Real sprites are 2–8.
 pub const MAX_FRAMES: usize = 16;
 
@@ -51,52 +53,66 @@ const DIACRITICS: [char; 40] = [
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
-    /// Cursor-positioned placements. Sprites float above the text.
+    /// Cursor-positioned placements. Sprites float above the text and can sit at
+    /// sub-cell pixel offsets.
     Direct,
-    /// Placeholder cells positioned by the multiplexer. Overwrites text.
+    /// Placeholder cells positioned by the multiplexer. Overwrites text, and
+    /// positions are whole cells only.
     Placeholder,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct Placed {
-    image_id: u32,
-    col: u16,
-    row: u16,
+/// Where and how big to draw one sprite.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Placement {
+    pub image_id: u32,
+    /// Cell footprint, needed by placeholder mode and for erasing.
+    pub cols: u16,
+    pub rows: u16,
+    pub col: u16,
+    pub row: u16,
+    /// Sub-cell offset in pixels, for motion finer than a character cell.
+    pub x_px: u16,
+    pub y_px: u16,
 }
 
 pub struct KittyRenderer {
     mode: Mode,
     /// Wrap graphics commands in tmux's DCS passthrough.
     wrap: bool,
-    /// Cell footprint of one sprite: what the terminal scales the image into.
-    cols: u16,
-    rows: u16,
+    /// Pixel size of one cell, for sub-cell offsets.
+    cell: (u16, u16),
+    /// image id → encoded PNG, kept so lost uploads can be resent.
+    images: HashMap<u32, Vec<u8>>,
+    /// Rotation order for the periodic re-upload.
+    rotation: Vec<u32>,
+    next_refresh: usize,
+    /// Image ids the terminal should currently know about.
     uploaded: HashSet<u32>,
-    /// placement id → what is currently on screen for that placement
-    placed: HashMap<u32, Placed>,
+    /// placement id → what is currently on screen for it.
+    placed: HashMap<u32, Placement>,
     seq: Vec<u8>,
     cells: String,
 }
 
 impl KittyRenderer {
     /// Pick the placement strategy from the environment.
-    pub fn new(cols: u16, rows: u16) -> Self {
+    pub fn new(cell: (u16, u16)) -> Self {
         let in_tmux = tmux::inside_tmux();
         Self::with_mode(
             if in_tmux { Mode::Placeholder } else { Mode::Direct },
             in_tmux,
-            cols,
-            rows,
+            cell,
         )
     }
 
-    pub fn with_mode(mode: Mode, wrap: bool, cols: u16, rows: u16) -> Self {
-        let limit = DIACRITICS.len() as u16;
+    pub fn with_mode(mode: Mode, wrap: bool, cell: (u16, u16)) -> Self {
         Self {
             mode,
             wrap,
-            cols: cols.clamp(1, limit),
-            rows: rows.clamp(1, limit),
+            cell: (cell.0.max(1), cell.1.max(1)),
+            images: HashMap::new(),
+            rotation: Vec::new(),
+            next_refresh: 0,
             uploaded: HashSet::new(),
             placed: HashMap::new(),
             seq: Vec::with_capacity(CHUNK_SIZE + 64),
@@ -104,109 +120,91 @@ impl KittyRenderer {
         }
     }
 
-    /// Cell footprint of one sprite, for callers that need to lay out around it.
-    pub fn footprint(&self) -> (u16, u16) {
-        (self.cols, self.rows)
-    }
-
-    /// Transmit one frame as image `image_id` (RGBA, direct payload). No-op if
-    /// that id is already in the terminal's image store.
+    /// Prepare and transmit one frame, scaled by `scale` with nearest-neighbour
+    /// so the pixel art stays exact. Returns the cell footprint the result
+    /// occupies. No-op beyond the footprint if the frame is already uploaded.
     pub fn upload(
         &mut self,
         image_id: u32,
         frame: &DecodedFrame,
         flip: bool,
+        scale: u32,
         out: &mut impl Write,
-    ) -> Result<()> {
+    ) -> Result<(u16, u16)> {
+        let footprint = self.footprint_of(&frame.pixels, scale);
         if self.uploaded.contains(&image_id) {
-            return Ok(());
+            return Ok(footprint);
         }
 
-        let img = prepare_frame(&frame.pixels, flip);
-        let (w, h) = (img.width(), img.height());
-        let encoded = B64.encode(img.as_raw());
-        let bytes = encoded.as_bytes();
-        let last = bytes.len().div_ceil(CHUNK_SIZE).saturating_sub(1);
-
-        for (i, chunk) in bytes.chunks(CHUNK_SIZE).enumerate() {
-            let more = u8::from(i < last);
-            if i == 0 {
-                self.gfx(
-                    out,
-                    &format!("a=t,f=32,i={image_id},s={w},v={h},q=2,m={more}"),
-                    chunk,
-                )?;
-            } else {
-                self.gfx(out, &format!("m={more}"), chunk)?;
-            }
+        let png = encode_png(&prepare_frame(&frame.pixels, flip, scale))?;
+        self.transmit(image_id, &png, out)?;
+        if self.images.insert(image_id, png).is_none() {
+            self.rotation.push(image_id);
         }
-
-        // Placeholder cells need a virtual placement to refer to.
-        if self.mode == Mode::Placeholder {
-            let (c, r) = (self.cols, self.rows);
-            self.gfx(
-                out,
-                &format!("a=p,U=1,i={image_id},c={c},r={r},q=2"),
-                &[],
-            )?;
-        }
-
-        self.uploaded.insert(image_id);
-        Ok(())
+        Ok(footprint)
     }
 
-    /// Show `image_id` at (col, row) for `placement`, replacing whatever that
-    /// placement was showing.
-    pub fn place(
-        &mut self,
-        placement: u32,
-        image_id: u32,
-        col: u16,
-        row: u16,
-        out: &mut impl Write,
-    ) -> Result<()> {
-        let target = Placed { image_id, col, row };
-        let prev = self.placed.get(&placement).copied();
-        if prev == Some(target) {
-            return Ok(());
-        }
+    /// Show `placement`, replacing whatever it was showing. Always re-emitted,
+    /// even when nothing moved: the terminal may have scrolled our placement
+    /// away or dropped it entirely since the last frame.
+    pub fn place(&mut self, id: u32, target: Placement, out: &mut impl Write) -> Result<()> {
+        let prev = self.placed.get(&id).copied();
 
         match self.mode {
             Mode::Direct => {
-                // Reusing a placement id with a different image would leave the
-                // old one on screen, so retire it first.
-                if let Some(prev) = prev.filter(|p| p.image_id != image_id) {
-                    self.delete_placement(out, prev.image_id, placement)?;
+                // A placement id belongs to its image, so a frame swap leaves the
+                // old image on screen unless it is retired first.
+                if let Some(prev) = prev.filter(|p| p.image_id != target.image_id) {
+                    self.delete_placement(out, prev.image_id, id)?;
                 }
-                // Plain CUP: tmux, if any, must see this itself.
-                write!(out, "\x1b[{};{}H", row + 1, col + 1)?;
-                let (c, r) = (self.cols, self.rows);
+                write!(out, "\x1b[{};{}H", target.row + 1, target.col + 1)?;
+                let (x, y) = (
+                    target.x_px.min(self.cell.0.saturating_sub(1)),
+                    target.y_px.min(self.cell.1.saturating_sub(1)),
+                );
+                // No c/r: the image is drawn at its natural pixel size, so the
+                // terminal never resamples it.
                 self.gfx(
                     out,
-                    &format!("a=p,i={image_id},p={placement},c={c},r={r},C=1,q=2"),
+                    &format!("a=p,i={},p={id},X={x},Y={y},C=1,q=2", target.image_id),
                     &[],
                 )?;
             }
             Mode::Placeholder => {
-                if let Some(prev) = prev.filter(|p| (p.col, p.row) != (col, row)) {
-                    self.blank_region(out, prev.col, prev.row)?;
+                if let Some(prev) = prev.filter(|p| (p.col, p.row) != (target.col, target.row)) {
+                    self.blank_region(out, prev)?;
                 }
-                self.write_placeholder_cells(out, image_id, col, row)?;
+                self.write_placeholder_cells(out, target)?;
             }
         }
 
-        self.placed.insert(placement, target);
+        self.placed.insert(id, target);
+        Ok(())
+    }
+
+    /// Re-send one image, cycling through them. Cheap insurance against a
+    /// terminal that dropped its image store when the screen was cleared.
+    pub fn refresh_next(&mut self, out: &mut impl Write) -> Result<()> {
+        if self.rotation.is_empty() {
+            return Ok(());
+        }
+        self.next_refresh %= self.rotation.len();
+        let image_id = self.rotation[self.next_refresh];
+        self.next_refresh += 1;
+        if let Some(png) = self.images.get(&image_id).cloned() {
+            self.transmit(image_id, &png, out)?;
+        }
         Ok(())
     }
 
     /// Remove one pet from the screen without touching the others.
-    pub fn clear(&mut self, placement: u32, out: &mut impl Write) -> Result<()> {
-        let Some(prev) = self.placed.remove(&placement) else {
+    pub fn clear(&mut self, id: u32, out: &mut impl Write) -> Result<()> {
+        let Some(prev) = self.placed.remove(&id) else {
             return Ok(());
         };
         match self.mode {
-            Mode::Direct => self.delete_placement(out, prev.image_id, placement)?,
-            Mode::Placeholder => self.blank_region(out, prev.col, prev.row)?,
+            Mode::Direct => self.delete_placement(out, prev.image_id, id)?,
+            Mode::Placeholder => self.blank_region(out, prev)?,
         }
         Ok(())
     }
@@ -214,8 +212,8 @@ impl KittyRenderer {
     /// Remove every placement we made. Other programs' images are left alone —
     /// `d=a` would delete theirs too.
     pub fn clear_all(&mut self, out: &mut impl Write) -> Result<()> {
-        for placement in self.placed.keys().copied().collect::<Vec<_>>() {
-            self.clear(placement, out)?;
+        for id in self.placed.keys().copied().collect::<Vec<_>>() {
+            self.clear(id, out)?;
         }
         Ok(())
     }
@@ -227,33 +225,94 @@ impl KittyRenderer {
         for image_id in std::mem::take(&mut self.uploaded) {
             self.gfx(out, &format!("a=d,d=I,i={image_id},q=2"), &[])?;
         }
+        self.images.clear();
+        self.rotation.clear();
         Ok(())
     }
 
-    /// Terminals may drop their image store on resize; forget what we think is
-    /// uploaded and placed so the next frame re-transmits.
-    pub fn on_resize(&mut self) {
+    /// Cell size changes with the font or the display; everything uploaded was
+    /// scaled for the old one, so start over.
+    pub fn on_resize(&mut self, cell: (u16, u16)) {
+        self.cell = (cell.0.max(1), cell.1.max(1));
         self.uploaded.clear();
+        self.images.clear();
+        self.rotation.clear();
+        self.next_refresh = 0;
         self.placed.clear();
+    }
+
+    /// Largest whole-number scale at which `native` fits a `cols`-wide cell box.
+    /// Whole numbers only: a 1.5× nearest-neighbour resize duplicates every
+    /// other row of pixels and visibly deforms the sprite.
+    pub fn integer_scale(&self, native: (u32, u32), cols: u16) -> u32 {
+        let box_w = u32::from(cols) * u32::from(self.cell.0);
+        let box_h = box_w; // sprites are square; keep them square on screen
+        let by_w = box_w / native.0.max(1);
+        let by_h = box_h / native.1.max(1);
+        by_w.min(by_h).max(1)
+    }
+
+    fn footprint_of(&self, img: &RgbaImage, scale: u32) -> (u16, u16) {
+        let (w, h) = (img.width() * scale, img.height() * scale);
+        let cols = div_ceil(w, u32::from(self.cell.0)).min(u32::from(DIACRITICS.len() as u16));
+        let rows = div_ceil(h, u32::from(self.cell.1)).min(u32::from(DIACRITICS.len() as u16));
+        (cols.max(1) as u16, rows.max(1) as u16)
+    }
+
+    fn transmit(&mut self, image_id: u32, png: &[u8], out: &mut impl Write) -> Result<()> {
+        let encoded = B64.encode(png);
+        let bytes = encoded.as_bytes();
+        let last = bytes.len().div_ceil(CHUNK_SIZE).saturating_sub(1);
+
+        for (i, chunk) in bytes.chunks(CHUNK_SIZE).enumerate() {
+            let more = u8::from(i < last);
+            if i == 0 {
+                self.gfx(out, &format!("a=t,f=100,i={image_id},q=2,m={more}"), chunk)?;
+            } else {
+                self.gfx(out, &format!("m={more}"), chunk)?;
+            }
+        }
+
+        // Placeholder cells refer to a virtual placement, which the transmit
+        // above just invalidated.
+        if self.mode == Mode::Placeholder {
+            if let Some(p) = self.placed.values().find(|p| p.image_id == image_id).copied() {
+                self.gfx(
+                    out,
+                    &format!(
+                        "a=p,U=1,i={image_id},c={},r={},q=2",
+                        p.cols, p.rows
+                    ),
+                    &[],
+                )?;
+            }
+        }
+
+        self.uploaded.insert(image_id);
+        Ok(())
     }
 
     /// One row of cells per sprite row: the foreground colour carries the image
     /// id, the combining marks carry the cell's position inside the image.
-    fn write_placeholder_cells(
-        &mut self,
-        out: &mut impl Write,
-        image_id: u32,
-        col: u16,
-        row: u16,
-    ) -> Result<()> {
+    fn write_placeholder_cells(&mut self, out: &mut impl Write, p: Placement) -> Result<()> {
+        // Placeholder cells need a virtual placement of the right size first.
+        self.gfx(
+            out,
+            &format!(
+                "a=p,U=1,i={},c={},r={},q=2",
+                p.image_id, p.cols, p.rows
+            ),
+            &[],
+        )?;
+
         let (r, g, b) = (
-            (image_id >> 16) & 0xFF,
-            (image_id >> 8) & 0xFF,
-            image_id & 0xFF,
+            (p.image_id >> 16) & 0xFF,
+            (p.image_id >> 8) & 0xFF,
+            p.image_id & 0xFF,
         );
-        for y in 0..self.rows {
+        for y in 0..p.rows.min(DIACRITICS.len() as u16) {
             self.cells.clear();
-            for x in 0..self.cols {
+            for x in 0..p.cols.min(DIACRITICS.len() as u16) {
                 self.cells.push(PLACEHOLDER);
                 self.cells.push(DIACRITICS[y as usize]);
                 self.cells.push(DIACRITICS[x as usize]);
@@ -261,8 +320,8 @@ impl KittyRenderer {
             write!(
                 out,
                 "\x1b[{};{}H\x1b[38;2;{};{};{}m{}\x1b[39m",
-                row + y + 1,
-                col + 1,
+                p.row + y + 1,
+                p.col + 1,
                 r,
                 g,
                 b,
@@ -274,23 +333,18 @@ impl KittyRenderer {
 
     /// Overwrite a sprite's cell footprint with spaces (placeholder mode only —
     /// there is no placement to withdraw, the cells *are* the placement).
-    fn blank_region(&self, out: &mut impl Write, col: u16, row: u16) -> Result<()> {
-        for y in 0..self.rows {
-            write!(out, "\x1b[{};{}H", row + y + 1, col + 1)?;
-            for _ in 0..self.cols {
+    fn blank_region(&self, out: &mut impl Write, p: Placement) -> Result<()> {
+        for y in 0..p.rows {
+            write!(out, "\x1b[{};{}H", p.row + y + 1, p.col + 1)?;
+            for _ in 0..p.cols {
                 out.write_all(b" ")?;
             }
         }
         Ok(())
     }
 
-    fn delete_placement(
-        &mut self,
-        out: &mut impl Write,
-        image_id: u32,
-        placement: u32,
-    ) -> Result<()> {
-        self.gfx(out, &format!("a=d,d=i,i={image_id},p={placement},q=2"), &[])
+    fn delete_placement(&mut self, out: &mut impl Write, image_id: u32, id: u32) -> Result<()> {
+        self.gfx(out, &format!("a=d,d=i,i={image_id},p={id},q=2"), &[])
     }
 
     fn gfx(&mut self, out: &mut impl Write, payload: &str, data: &[u8]) -> Result<()> {
@@ -304,19 +358,40 @@ impl KittyRenderer {
     }
 }
 
-
-
-fn prepare_frame(img: &RgbaImage, flip: bool) -> RgbaImage {
-    let scaled = if img.width() == TARGET_PX && img.height() == TARGET_PX {
-        img.clone()
+fn div_ceil(a: u32, b: u32) -> u32 {
+    if b == 0 {
+        1
     } else {
-        imageops::resize(img, TARGET_PX, TARGET_PX, imageops::FilterType::Nearest)
-    };
-    if flip {
-        imageops::flip_horizontal(&scaled)
-    } else {
-        scaled
+        a.div_ceil(b)
     }
+}
+
+fn prepare_frame(img: &RgbaImage, flip: bool, scale: u32) -> RgbaImage {
+    let flipped = if flip {
+        imageops::flip_horizontal(img)
+    } else {
+        img.clone()
+    };
+    if scale <= 1 {
+        return flipped;
+    }
+    imageops::resize(
+        &flipped,
+        img.width() * scale,
+        img.height() * scale,
+        imageops::FilterType::Nearest,
+    )
+}
+
+fn encode_png(img: &RgbaImage) -> Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(img.as_raw().len() / 4);
+    PngEncoder::new(&mut out).write_image(
+        img.as_raw(),
+        img.width(),
+        img.height(),
+        ExtendedColorType::Rgba8,
+    )?;
+    Ok(out)
 }
 
 /// Stable image id per (species, shiny, walk, flip, frame). Always >= 1, since

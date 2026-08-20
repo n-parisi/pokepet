@@ -5,6 +5,10 @@ use super::gif::DecodedFrame;
 pub struct SpriteSheet {
     pub species_id: u16,
     pub shiny: bool,
+    /// Which way the artwork faces before we mirror it. The sprite pack draws
+    /// its Pokemon facing right; PokeAPI's face left, and drawing those with the
+    /// pack's assumption makes them walk backwards.
+    pub faces_right: bool,
     /// Frames for the idle animation
     idle: Vec<DecodedFrame>,
     /// Frames for the walk animation (empty = use idle for both)
@@ -15,16 +19,22 @@ impl SpriteSheet {
     pub fn new(
         species_id: u16,
         shiny: bool,
+        faces_right: bool,
         idle: Vec<DecodedFrame>,
         walk: Vec<DecodedFrame>,
     ) -> Self {
-        Self { species_id, shiny, idle, walk }
+        Self { species_id, shiny, faces_right, idle, walk }
     }
 
     /// Build from a single animation source — use same frames for idle and walk.
-    pub fn from_single(species_id: u16, shiny: bool, frames: Vec<DecodedFrame>) -> Self {
+    pub fn from_single(
+        species_id: u16,
+        shiny: bool,
+        faces_right: bool,
+        frames: Vec<DecodedFrame>,
+    ) -> Self {
         let walk = frames.clone();
-        Self { species_id, shiny, idle: frames, walk }
+        Self { species_id, shiny, faces_right, idle: frames, walk }
     }
 
     pub fn idle_frames(&self) -> &[DecodedFrame] {
