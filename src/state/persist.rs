@@ -23,6 +23,20 @@ pub fn sprite_dir() -> Result<PathBuf> {
     Ok(dir)
 }
 
+/// Where shell integration drops the row its prompt is sitting on, one file per
+/// terminal so several sessions never confuse each other.
+pub fn prompt_row_dir() -> Result<PathBuf> {
+    let dir = data_dir()?.join("prompt");
+    std::fs::create_dir_all(&dir)?;
+    Ok(dir)
+}
+
+/// The prompt-row file for a given tty (`ttys003`, `pts/4` → `pts-4`).
+pub fn prompt_row_path(tty: &str) -> Result<PathBuf> {
+    let name = tty.trim_start_matches("/dev/").replace('/', "-");
+    Ok(prompt_row_dir()?.join(name))
+}
+
 pub fn load() -> Result<Party> {
     let path = state_path()?;
     if !path.exists() {

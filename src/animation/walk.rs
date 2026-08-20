@@ -1,6 +1,6 @@
 use rand::Rng;
 
-use crate::config::Movement;
+use crate::config::{Anchor, Movement};
 
 /// Base pace in columns per tick, before the user's speed multiplier. At 8 fps
 /// this is roughly 1.2–3.2 columns per second — a stroll, not a screensaver.
@@ -21,21 +21,29 @@ const PAUSE_CHANCE: f64 = 0.3;
 /// How long such a breather lasts: 1–3.5s at 8 fps.
 const PAUSE_TICKS: std::ops::Range<u32> = 8..28;
 
-/// Pet movement. In [`Movement::Free`] the pet bounces around the whole
-/// terminal off all four edges; in [`Movement::Ground`] it walks left and right
-/// along the bottom, standing on one of `depth` rows so a crowd does not end up
-/// in a single line. Direction determines sprite flip.
+/// Pet movement. In [`Movement::Free`] the pet bounces around its play area; in
+/// [`Movement::Ground`] it walks left and right along the area's floor, standing
+/// on one of `depth` rows so a crowd does not end up in a single line. The
+/// [`Anchor`] decides where that play area is — the bottom of the terminal, the
+/// top, or the space below the shell prompt.
 pub struct Walker {
     pub x: f32,
     pub y: f32,
     dx: f32, // columns per tick (positive = right)
     dy: f32, // rows per tick    (positive = down)
+    /// Columns walked in total, which is what drives the walk cycle: a pet that
+    /// creeps should move its legs slowly, not flail in place.
+    travelled: f32,
     sprite_cols: u16,
     sprite_rows: u16,
     term_cols: u16,
     term_rows: u16,
     mode: Movement,
+    anchor: Anchor,
     speed: f32,
+    /// First row below the shell prompt, as reported by shell integration.
+    /// Zero means "not known", which makes `Anchor::Prompt` behave like `Top`.
+    prompt_row: u16,
     /// Ground mode: how many rows deep the walkable strip is.
     depth: u16,
     /// Ground mode: which of those rows this pet is standing on (0 = frontmost).
@@ -57,8 +65,10 @@ impl Walker {
         sprite_cols: u16,
         sprite_rows: u16,
         mode: Movement,
+        anchor: Anchor,
         speed: f32,
         depth: u16,
+        prompt_row: u16,
         rng: &mut impl Rng,
     ) -> Self {
         let mut walker = Self {
@@ -66,12 +76,15 @@ impl Walker {
             y: 0.0,
             dx: 0.0,
             dy: 0.0,
+            travelled: 0.0,
             sprite_cols,
             sprite_rows,
             term_cols,
             term_rows,
             mode,
-            speed: speed.max(0.01),
+            anchor,
+            speed: speed.max(0.001),
+            prompt_row,
             depth: depth.max(1),
             band: 0,
             nudge_ticks: rng.gen_range(NUDGE_TICKS),
@@ -82,12 +95,38 @@ impl Walker {
         walker.x = rng.gen_range(0.0..walker.max_x().max(1.0));
         walker.band = rng.gen_range(0..walker.bands());
         walker.y = match mode {
-            Movement::Free => rng.gen_range(0.0..walker.max_y().max(1.0)),
+            Movement::Free => {
+                let (top, floor) = (walker.min_y(), walker.max_y());
+                if floor > top {
+                    rng.gen_range(top..floor)
+                } else {
+                    top
+                }
+            }
             Movement::Ground => walker.band_row(),
         };
         walker.pick_direction(rng);
         walker.facing_left = walker.dx < 0.0;
         walker
+    }
+
+    /// Shell integration reports where the prompt is; the play area follows it.
+    pub fn set_prompt_row(&mut self, row: u16) {
+        if self.prompt_row == row {
+            return;
+        }
+        self.prompt_row = row;
+        if self.anchor == Anchor::Prompt {
+            self.y = match self.mode {
+                Movement::Ground => self.band_row(),
+                Movement::Free => self.y.clamp(self.min_y(), self.max_y()),
+            };
+        }
+    }
+
+    /// Total columns walked, which drives the walk cycle.
+    pub fn travelled(&self) -> f32 {
+        self.travelled
     }
 
     pub fn tick(&mut self, rng: &mut impl Rng) {
@@ -97,10 +136,11 @@ impl Walker {
             return;
         }
 
+        let before_x = self.x;
         self.x += self.dx;
         self.y += self.dy;
 
-        let (max_x, max_y) = (self.max_x(), self.max_y());
+        let (max_x, max_y, min_y) = (self.max_x(), self.max_y(), self.min_y());
 
         if self.x <= 0.0 {
             self.x = 0.0;
@@ -109,11 +149,12 @@ impl Walker {
             self.x = max_x;
             self.dx = -self.dx.abs();
         }
+        self.travelled += (self.x - before_x).abs();
 
         match self.mode {
             Movement::Free => {
-                if self.y <= 0.0 {
-                    self.y = 0.0;
+                if self.y <= min_y {
+                    self.y = min_y;
                     self.dy = self.dy.abs();
                 } else if self.y >= max_y {
                     self.y = max_y;
@@ -161,7 +202,7 @@ impl Walker {
         self.term_rows = term_rows;
         self.x = self.x.clamp(0.0, self.max_x());
         self.y = match self.mode {
-            Movement::Free => self.y.clamp(0.0, self.max_y()),
+            Movement::Free => self.y.clamp(self.min_y(), self.max_y()),
             Movement::Ground => self.band_row(),
         };
     }
@@ -210,15 +251,45 @@ impl Walker {
     }
 
     /// Depth rows actually available: the configured depth, minus whatever the
-    /// terminal is too short to give us.
+    /// play area is too short to give us.
     fn bands(&self) -> u16 {
-        self.depth.min(self.max_y() as u16 + 1).max(1)
+        let room = (self.max_y() - self.min_y()) as u16 + 1;
+        self.depth.min(room).max(1)
     }
 
-    /// Row this pet stands on: band 0 is the floor, higher bands sit further back.
+    /// Row this pet stands on. Band 0 is the edge the pets are anchored to;
+    /// higher bands sit further "back" — upwards from the bottom, downwards from
+    /// the top or from the prompt.
     fn band_row(&self) -> f32 {
-        let band = self.band.min(self.bands().saturating_sub(1));
-        self.max_y() - f32::from(band)
+        let band = f32::from(self.band.min(self.bands().saturating_sub(1)));
+        match self.effective_anchor() {
+            Anchor::Bottom => self.max_y() - band,
+            Anchor::Top | Anchor::Prompt => (self.min_y() + band).min(self.max_y()),
+        }
+    }
+
+    /// Topmost row a sprite may occupy: the prompt's next line when anchored to
+    /// the prompt, otherwise the top of the terminal.
+    fn min_y(&self) -> f32 {
+        match self.effective_anchor() {
+            Anchor::Bottom | Anchor::Top => 0.0,
+            Anchor::Prompt => f32::from(self.prompt_row).min(self.max_y()),
+        }
+    }
+
+    /// `Anchor::Prompt` needs both a known prompt row and enough room beneath it
+    /// for a sprite; otherwise the pets would be squeezed onto the prompt they
+    /// are supposed to stay clear of, so they go to the top instead.
+    fn effective_anchor(&self) -> Anchor {
+        if self.anchor != Anchor::Prompt {
+            return self.anchor;
+        }
+        let floor = self.term_rows.saturating_sub(self.sprite_rows.saturating_add(1));
+        if self.prompt_row > 0 && self.prompt_row <= floor {
+            Anchor::Prompt
+        } else {
+            Anchor::Top
+        }
     }
 
     fn max_x(&self) -> f32 {
@@ -245,9 +316,34 @@ mod tests {
     const FLOOR: u16 = ROWS - SPRITE_H - 1;
 
     fn walker(mode: Movement, speed: f32, depth: u16) -> Walker {
+        anchored(mode, Anchor::Bottom, speed, depth, 0)
+    }
+
+    fn anchored(mode: Movement, anchor: Anchor, speed: f32, depth: u16, prompt_row: u16) -> Walker {
         // Same seed for every walker so the varied parameter is the only variable.
         let mut rng = SmallRng::seed_from_u64(42);
-        Walker::new(COLS, ROWS, SPRITE_W, SPRITE_H, mode, speed, depth, &mut rng)
+        Walker::new(
+            COLS, ROWS, SPRITE_W, SPRITE_H, mode, anchor, speed, depth, prompt_row, &mut rng,
+        )
+    }
+
+    /// A terminal wide enough that no wall is ever reached, so any turn must come
+    /// from the pet changing its own mind.
+    fn endless(mode: Movement, speed: f32, seed: u64) -> Walker {
+        let mut w = Walker::new(
+            4000,
+            ROWS,
+            SPRITE_W,
+            SPRITE_H,
+            mode,
+            Anchor::Bottom,
+            speed,
+            1,
+            0,
+            &mut SmallRng::seed_from_u64(seed),
+        );
+        w.x = 2000.0;
+        w
     }
 
     /// Distance covered horizontally over `ticks`. Runs in a deliberately huge
@@ -255,17 +351,7 @@ mod tests {
     /// travel this measures.
     fn travel(mode: Movement, speed: f32, ticks: u32) -> f32 {
         let mut rng = SmallRng::seed_from_u64(7);
-        let mut w = Walker::new(
-            4000,
-            400,
-            SPRITE_W,
-            SPRITE_H,
-            mode,
-            speed,
-            1,
-            &mut SmallRng::seed_from_u64(42),
-        );
-        w.x = 2000.0;
+        let mut w = endless(mode, speed, 42);
         let mut distance = 0.0;
         let mut prev = w.x;
         for _ in 0..ticks {
@@ -293,17 +379,7 @@ mod tests {
         // Wide terminal so no wall is ever reached: any turn must come from the
         // pet changing its own mind.
         let mut rng = SmallRng::seed_from_u64(5);
-        let mut w = Walker::new(
-            4000,
-            ROWS,
-            SPRITE_W,
-            SPRITE_H,
-            Movement::Ground,
-            1.0,
-            1,
-            &mut SmallRng::seed_from_u64(1),
-        );
-        w.x = 2000.0;
+        let mut w = endless(Movement::Ground, 1.0, 1);
         let start_facing = w.facing_left();
 
         let mut turned_at = None;
@@ -455,8 +531,10 @@ mod tests {
                     SPRITE_W,
                     SPRITE_H,
                     Movement::Ground,
+                    Anchor::Bottom,
                     1.0,
                     3,
+                    0,
                     &mut rng,
                 )
             })
@@ -481,10 +559,113 @@ mod tests {
     #[test]
     fn depth_is_clamped_by_a_short_terminal() {
         let mut rng = SmallRng::seed_from_u64(9);
-        let mut w = Walker::new(80, 7, SPRITE_W, SPRITE_H, Movement::Ground, 1.0, 6, &mut rng);
+        let mut w = Walker::new(
+            80,
+            7,
+            SPRITE_W,
+            SPRITE_H,
+            Movement::Ground,
+            Anchor::Bottom,
+            1.0,
+            6,
+            0,
+            &mut rng,
+        );
         for _ in 0..500 {
             w.tick(&mut rng);
             assert!(w.row() <= 7 - SPRITE_H - 1);
         }
+    }
+
+    #[test]
+    fn top_anchor_keeps_pets_off_the_prompt() {
+        let mut rng = SmallRng::seed_from_u64(7);
+        let mut w = anchored(Movement::Ground, Anchor::Top, 1.0, 3, 0);
+        for _ in 0..2000 {
+            w.tick(&mut rng);
+            assert!(
+                w.row() < 3,
+                "top-anchored pet wandered down to row {} (strip is 3 deep)",
+                w.row()
+            );
+        }
+    }
+
+    #[test]
+    fn prompt_anchor_walks_below_the_prompt() {
+        let prompt_row = 8; // shell reported its prompt on line 8 (1-based)
+        let mut rng = SmallRng::seed_from_u64(7);
+        let mut w = anchored(Movement::Ground, Anchor::Prompt, 1.0, 3, prompt_row);
+        for _ in 0..2000 {
+            w.tick(&mut rng);
+            assert!(
+                w.row() >= prompt_row,
+                "pet at row {} climbed onto the prompt at {prompt_row}",
+                w.row()
+            );
+            assert!(w.row() <= FLOOR, "pet at row {} fell past the floor", w.row());
+        }
+    }
+
+    #[test]
+    fn prompt_anchor_follows_the_prompt_down_the_screen() {
+        let mut rng = SmallRng::seed_from_u64(7);
+        let mut w = anchored(Movement::Ground, Anchor::Prompt, 1.0, 1, 4);
+        for _ in 0..40 {
+            w.tick(&mut rng);
+        }
+        assert_eq!(w.row(), 4);
+
+        // A command scrolled the prompt further down; the pets should move with it.
+        w.set_prompt_row(11);
+        assert_eq!(w.row(), 11);
+        for _ in 0..40 {
+            w.tick(&mut rng);
+            assert_eq!(w.row(), 11, "pet did not follow the prompt");
+        }
+    }
+
+    /// With the prompt at the very bottom there is no room underneath, so pets
+    /// go to the top rather than sitting on top of the prompt.
+    #[test]
+    fn prompt_anchor_falls_back_to_the_top_when_there_is_no_room() {
+        let mut rng = SmallRng::seed_from_u64(7);
+        let mut w = anchored(Movement::Ground, Anchor::Prompt, 1.0, 1, ROWS - 1);
+        for _ in 0..500 {
+            w.tick(&mut rng);
+            assert_eq!(w.row(), 0, "expected the top strip as a fallback");
+        }
+    }
+
+    /// An unknown prompt row (no shell integration installed) must not park pets
+    /// at row 0 forever *and* must not crash — it behaves like `top`.
+    #[test]
+    fn prompt_anchor_without_shell_integration_behaves_like_top() {
+        let mut rng = SmallRng::seed_from_u64(7);
+        let mut w = anchored(Movement::Ground, Anchor::Prompt, 1.0, 2, 0);
+        for _ in 0..500 {
+            w.tick(&mut rng);
+            assert!(w.row() < 2);
+        }
+    }
+
+    #[test]
+    fn travelled_tracks_columns_walked() {
+        let mut rng = SmallRng::seed_from_u64(7);
+        let mut w = endless(Movement::Ground, 1.0, 1);
+        assert_eq!(w.travelled(), 0.0);
+
+        let mut expected = 0.0;
+        let mut prev = w.x;
+        for _ in 0..100 {
+            w.tick(&mut rng);
+            expected += (w.x - prev).abs();
+            prev = w.x;
+        }
+        assert!(
+            (w.travelled() - expected).abs() < 0.001,
+            "travelled={} expected={expected}",
+            w.travelled()
+        );
     }
 }

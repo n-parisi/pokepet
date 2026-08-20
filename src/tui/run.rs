@@ -16,9 +16,24 @@ use crate::{
 
 // ── Public API ────────────────────────────────────────────────────────────────
 
+/// How chatty starting the daemon should be.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Announce {
+    /// First start: report what was loaded and how to stop it.
+    Yes,
+    /// Picking up a settings or party change: say nothing, the pets are already
+    /// on screen and the user did not ask for a status report.
+    No,
+}
+
 /// Start the pet daemon. Caches the sprite first so the daemon starts
 /// instantly, then detaches it into the background and returns the prompt.
 pub async fn run(party: Party, renderer_kind: RendererKind) -> Result<()> {
+    start(party, renderer_kind, Announce::Yes).await
+}
+
+pub async fn start(party: Party, renderer_kind: RendererKind, announce: Announce) -> Result<()> {
+    let loud = announce == Announce::Yes;
     if !io::stdout().is_terminal() {
         anyhow::bail!("petcli requires an interactive terminal.");
     }
@@ -26,7 +41,9 @@ pub async fn run(party: Party, renderer_kind: RendererKind) -> Result<()> {
     // Already running?
     if let Some(pid) = read_pid()? {
         if process_alive(pid) {
-            println!("Pet already running (PID {pid}). Use `petcli stop` to remove it.");
+            if loud {
+                println!("Pet already running (PID {pid}). Use `petcli stop` to remove it.");
+            }
             return Ok(());
         }
         // Stale pid file
@@ -42,17 +59,22 @@ pub async fn run(party: Party, renderer_kind: RendererKind) -> Result<()> {
         .collect();
 
     if alive.is_empty() {
-        println!("No Pokemon set. Run `petcli set <name>` first.");
+        if loud {
+            println!("No Pokemon set. Run `petcli set <name>` first.");
+        }
         return Ok(());
     }
 
     // Warm sprite cache for all alive pets so the daemon starts instantly
     for pet in &alive {
-        print!("Loading {}... ", pet.display_name());
-        let _ = io::Write::flush(&mut io::stdout());
+        if loud {
+            print!("Loading {}... ", pet.display_name());
+            let _ = io::Write::flush(&mut io::stdout());
+        }
         match sprite::load_sheet(pet.species_id, pet.shiny).await {
-            Ok(_) => println!("ok"),
-            Err(e) => println!("(offline: {e})"),
+            Ok(_) if loud => println!("ok"),
+            Err(e) if loud => println!("(offline: {e})"),
+            _ => {}
         }
     }
 
@@ -70,6 +92,14 @@ pub async fn run(party: Party, renderer_kind: RendererKind) -> Result<()> {
         .stdout(Stdio::null())
         .stderr(Stdio::null());
 
+    // Our stdout is still the terminal here; the daemon's will be /dev/null, and
+    // `ttyname()` on a `/dev/tty` descriptor cannot recover the device name. So
+    // resolve it now, while we can, for the prompt-tracking file.
+    #[cfg(unix)]
+    if let Some(tty) = crate::tui::daemon::resolve_tty_name(libc::STDOUT_FILENO) {
+        cmd.env("PETCLI_TTY", tty);
+    }
+
     // On Windows, prevent a console window from appearing for the child process
     #[cfg(windows)]
     {
@@ -83,9 +113,11 @@ pub async fn run(party: Party, renderer_kind: RendererKind) -> Result<()> {
     std::fs::write(pid_path()?, pid.to_string())?;
     std::mem::forget(child); // detach — let it run in background
 
-    let names: Vec<String> = alive.iter().map(|p| p.display_name()).collect();
-    println!("{} now walking in your terminal!", names.join(", "));
-    println!("Run `petcli stop` to remove  |  `petcli add <name>` to add more");
+    if loud {
+        let names: Vec<String> = alive.iter().map(|p| p.display_name()).collect();
+        println!("{} now walking in your terminal!", names.join(", "));
+        println!("Run `petcli stop` to remove  |  `petcli add <name>` to add more");
+    }
     Ok(())
 }
 
@@ -124,8 +156,9 @@ pub async fn restart_if_running(party: &crate::state::party::Party, renderer_kin
     std::thread::sleep(std::time::Duration::from_millis(250));
     let _ = std::fs::remove_file(pid_path()?);
 
-    // Restart with updated party
-    run(party.clone(), renderer_kind).await
+    // Restart with the updated party/settings, without narrating it: the pets
+    // are already on screen and the user asked for a change, not a report.
+    start(party.clone(), renderer_kind, Announce::No).await
 }
 
 /// Kill the daemon and restore the terminal.

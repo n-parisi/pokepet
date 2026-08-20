@@ -1,7 +1,7 @@
 use anyhow::{bail, Result};
 
 use crate::{
-    config::{self, Config, Movement},
+    config::{self, Anchor, Config, Movement},
     error::PetcliError,
     state::{
         party::Party,
@@ -142,6 +142,18 @@ pub fn show_config(cfg: &Config) {
         config::DEPTH_RANGE.start(),
         config::DEPTH_RANGE.end(),
     );
+    println!(
+        "  {:<10} {:<10} animation pace multiplier ({}-{})",
+        "anim",
+        fmt_speed(cfg.pets.anim),
+        fmt_speed(*config::ANIM_RANGE.start()),
+        fmt_speed(*config::ANIM_RANGE.end()),
+    );
+    println!(
+        "  {:<10} {:<10} bottom | top | prompt",
+        "anchor",
+        cfg.pets.anchor.as_str(),
+    );
     println!();
     println!("Change with `petcli config <key> <value>`, e.g. `petcli config movement ground`.");
     println!("Stored in {}", config::path_for_display());
@@ -154,6 +166,8 @@ pub fn show_config_key(cfg: &Config, key: &str) -> Result<()> {
         "movement" => cfg.pets.movement.as_str().to_string(),
         "size" => cfg.pets.size.to_string(),
         "depth" => cfg.pets.depth.to_string(),
+        "anim" => fmt_speed(cfg.pets.anim),
+        "anchor" => cfg.pets.anchor.as_str().to_string(),
         other => bail!("{}", unknown_key(other)),
     };
     println!("{} = {}", key.trim().to_ascii_lowercase(), value);
@@ -209,6 +223,26 @@ pub fn set_config(cfg: &mut Config, key: &str, value: &str) -> Result<()> {
             ),
         },
 
+        "anim" => match value.trim().parse::<f32>() {
+            Ok(v) if config::ANIM_RANGE.contains(&v) => {
+                cfg.pets.anim = v;
+                println!("anim set to {}", fmt_speed(v));
+            }
+            _ => bail!(
+                "anim must be a number between {} and {} (got \"{value}\")",
+                fmt_speed(*config::ANIM_RANGE.start()),
+                fmt_speed(*config::ANIM_RANGE.end()),
+            ),
+        },
+
+        "anchor" => match Anchor::parse(value) {
+            Some(a) => {
+                cfg.pets.anchor = a;
+                println!("anchor set to {}", a.as_str());
+            }
+            None => bail!("anchor must be `bottom`, `top` or `prompt` (got \"{value}\")"),
+        },
+
         other => bail!("{}", unknown_key(other)),
     }
     Ok(())
@@ -245,6 +279,36 @@ pub fn list_pokemon() {
     println!("  petcli add <name/num>   — add directly by name or number");
 }
 
+/// Print the shell snippet that reports the prompt's row, so `anchor = prompt`
+/// pets know where the prompt is and can walk below it.
+pub fn shell_init(shell: Option<&str>) -> Result<()> {
+    let shell = match shell {
+        Some(s) => s.trim().to_ascii_lowercase(),
+        None => match std::env::var("SHELL").ok().and_then(|path| {
+            std::path::Path::new(&path)
+                .file_name()
+                .map(|name| name.to_string_lossy().trim().to_ascii_lowercase())
+        }) {
+            Some(name) => name,
+            None => bail!(
+                "could not detect your shell from $SHELL — name it explicitly, \
+                 e.g. `petcli shell-init zsh` or `petcli shell-init bash`"
+            ),
+        },
+    };
+
+    let dir = crate::state::persist::prompt_row_dir()?;
+    let dir = dir.display().to_string();
+
+    let snippet = match shell.as_str() {
+        "zsh" => ZSH_SHELL_INIT.replace("{dir}", &dir),
+        "bash" => BASH_SHELL_INIT.replace("{dir}", &dir),
+        other => bail!("shell integration supports `zsh` and `bash` (got \"{other}\")"),
+    };
+    print!("{snippet}");
+    Ok(())
+}
+
 // ── Internal ──────────────────────────────────────────────────────────────────
 
 /// Speeds always read as decimals: `1` would look like a count, `1.0` reads as
@@ -258,8 +322,61 @@ fn fmt_speed(speed: f32) -> String {
 }
 
 fn unknown_key(key: &str) -> String {
-    format!("unknown setting `{key}` — valid keys are `speed`, `movement`, `size`, `depth`")
+    format!(
+        "unknown setting `{key}` — valid keys are `speed`, `movement`, `size`, `depth`, `anim`, `anchor`"
+    )
 }
+
+/// Load-bearing: written against the daemon's prompt-row reader. `{dir}` is the
+/// only placeholder; the shell — not Rust — expands everything else.
+const ZSH_SHELL_INIT: &str = r#"# petcli shell integration — reports the prompt row so pets can walk below it.
+# Add to ~/.zshrc:  eval "$(petcli shell-init zsh)"
+_petcli_prompt_file="{dir}/${TTY:t}"
+_petcli_report_prompt_row() {
+  [[ -t 1 ]] || return
+  local pos row expanded
+  local -a plines
+  local -i lines
+  print -n $'\e[6n' > /dev/tty
+  read -s -d 'R' pos < /dev/tty || return
+  row=${${pos#*\[}%%;*}
+  [[ -n $row ]] || return
+  # precmd runs before the prompt is printed, so the cursor is on the prompt's
+  # FIRST line. Multi-line prompts (starship's default) need the last one.
+  expanded=${(%%)PROMPT}
+  plines=( ${(f)expanded} )
+  lines=${#plines}
+  [[ $expanded == *$'\n' ]] && (( lines++ ))
+  (( lines < 1 )) && lines=1
+  print -r -- $(( row + lines - 1 )) > "$_petcli_prompt_file"
+}
+autoload -Uz add-zsh-hook
+add-zsh-hook precmd _petcli_report_prompt_row
+"#;
+
+const BASH_SHELL_INIT: &str = r#"# petcli shell integration — reports the prompt row so pets can walk below it.
+# Add to ~/.bashrc:  eval "$(petcli shell-init bash)"
+_petcli_prompt_file="{dir}/$(basename "$(tty 2>/dev/null || echo unknown)")"
+_petcli_report_prompt_row() {
+  [[ -t 1 ]] || return
+  local pos row lines
+  printf '\e[6n' > /dev/tty
+  IFS= read -rsd R pos < /dev/tty || return
+  row="${pos#*[}"
+  row="${row%%;*}"
+  [[ -n $row ]] || return
+  # PROMPT_COMMAND runs before the prompt is printed: count the prompt's lines
+  # so a multi-line PS1 reports its last row, not its first.
+  lines="${PS1//[!$'\n']/}"
+  lines=$(( ${#lines} + 1 ))
+  printf '%s\n' "$(( row + lines - 1 ))" > "$_petcli_prompt_file"
+}
+case "$PROMPT_COMMAND" in
+  *_petcli_report_prompt_row*) ;;
+  "") PROMPT_COMMAND=_petcli_report_prompt_row ;;
+  *) PROMPT_COMMAND="_petcli_report_prompt_row;$PROMPT_COMMAND" ;;
+esac
+"#;
 
 fn pokemon_name(species_id: u16) -> &'static str {
     POKEMON.iter()

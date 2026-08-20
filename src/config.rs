@@ -30,6 +30,48 @@ pub struct PetsConfig {
     /// stands at varying depths instead of in one line.
     #[serde(default = "default_depth")]
     pub depth: u16,
+    /// Animation pace multiplier. The walk cycle is driven by distance walked,
+    /// so it already slows down with `speed`; this is the extra dial for how
+    /// busy the legs look.
+    #[serde(default = "default_anim", serialize_with = "serialize_speed")]
+    pub anim: f32,
+    /// Which edge of the terminal the pets belong to.
+    #[serde(default)]
+    pub anchor: Anchor,
+}
+
+/// Where the walkable area sits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Anchor {
+    /// Along the bottom of the terminal — where your prompt usually is.
+    #[default]
+    Bottom,
+    /// Along the top, out of the prompt's way.
+    Top,
+    /// Just below the prompt, tracked live via shell integration
+    /// (`petcli shell-init`). Falls back to `top` when the prompt is at the
+    /// bottom of the screen and there is no room underneath it.
+    Prompt,
+}
+
+impl Anchor {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_lowercase().as_str() {
+            "bottom" => Some(Self::Bottom),
+            "top" => Some(Self::Top),
+            "prompt" => Some(Self::Prompt),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Bottom => "bottom",
+            Self::Top => "top",
+            Self::Prompt => "prompt",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -59,9 +101,12 @@ impl Movement {
     }
 }
 
-pub const SPEED_RANGE: std::ops::RangeInclusive<f32> = 0.1..=5.0;
+/// Speed goes far below 1.0 on purpose: a barely-creeping pet reads as ambient
+/// rather than as motion demanding attention.
+pub const SPEED_RANGE: std::ops::RangeInclusive<f32> = 0.02..=5.0;
 pub const SIZE_RANGE: std::ops::RangeInclusive<u16> = 4..=40;
 pub const DEPTH_RANGE: std::ops::RangeInclusive<u16> = 1..=6;
+pub const ANIM_RANGE: std::ops::RangeInclusive<f32> = 0.1..=3.0;
 
 fn default_speed() -> f32 {
     1.0
@@ -75,6 +120,10 @@ fn default_depth() -> u16 {
     3
 }
 
+fn default_anim() -> f32 {
+    1.0
+}
+
 impl Default for PetsConfig {
     fn default() -> Self {
         Self {
@@ -82,6 +131,8 @@ impl Default for PetsConfig {
             movement: Movement::default(),
             size: default_size(),
             depth: default_depth(),
+            anim: default_anim(),
+            anchor: Anchor::default(),
         }
     }
 }
@@ -120,8 +171,22 @@ fn config_path() -> Result<PathBuf> {
     Ok(dir.join("config.toml"))
 }
 
+/// Lenient load for the daemon: a broken file must not stop the pets, so it
+/// falls back to defaults.
 pub fn load() -> Config {
     load_inner().unwrap_or_default()
+}
+
+/// Strict load for anything that will write the file back. Saving a defaulted
+/// config over a file we failed to parse would silently throw away settings the
+/// user typed by hand, so refuse instead.
+pub fn load_for_edit() -> Result<Config> {
+    load_inner().with_context(|| {
+        format!(
+            "refusing to overwrite {} — fix or delete it first",
+            path_for_display()
+        )
+    })
 }
 
 fn load_inner() -> Result<Config> {

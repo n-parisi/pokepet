@@ -71,7 +71,7 @@ fn decay_skip_for_fainted_pet() {
 
 #[test]
 fn level_evolution_triggers_at_threshold() {
-    let mut pet = alive_pet(80.0, 80.0, 80.0, 16, 0);
+    let pet = alive_pet(80.0, 80.0, 80.0, 16, 0);
     // Bulbasaur evolves at level 16
     let result = crate::sim::evolution::check(&pet);
     assert_eq!(result, Some(2), "Bulbasaur should evolve into Ivysaur (#2) at Lv16");

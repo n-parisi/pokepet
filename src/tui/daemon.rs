@@ -52,7 +52,8 @@ struct PetActor {
     species_id: u16,
     shiny: bool,
     walker: Walker,
-    frame_idx: usize,
+    /// Which animation frame to draw, advanced by distance walked.
+    frames: FrameCursor,
     /// Kitty placement id — one per pet, so pets erase independently.
     placement: u32,
     /// Cell footprint, needed to erase the right region.
@@ -82,6 +83,7 @@ impl PetActor {
         renderer_kind: RendererKind,
         kitty: &mut KittyRenderer,
         out: &mut impl Write,
+        prompt_row: u16,
     ) -> Self {
         let sheet = sprite::load_sheet(species_id, shiny).await.ok();
 
@@ -131,8 +133,10 @@ impl PetActor {
             sprite_cols,
             sprite_rows,
             pets.movement,
+            pets.anchor,
             pets.speed,
             pets.depth,
+            prompt_row,
             rng,
         );
 
@@ -140,7 +144,7 @@ impl PetActor {
             species_id,
             shiny,
             walker,
-            frame_idx: 0,
+            frames: FrameCursor::default(),
             placement,
             sprite_cols,
             sprite_rows,
@@ -153,9 +157,24 @@ impl PetActor {
         }
     }
 
-    fn tick(&mut self, rng: &mut SmallRng) {
+    /// Advance the pet. The walk cycle is driven by *distance walked*, so a pet
+    /// with `speed = 0.05` plants its feet slowly instead of sprinting on the
+    /// spot; the idle cycle runs on a slow clock, since a resting pet covers no
+    /// distance at all.
+    fn tick(&mut self, rng: &mut SmallRng, anim: &AnimPace) {
+        let before = self.walker.travelled();
         self.walker.tick(rng);
-        self.frame_idx = self.frame_idx.wrapping_add(1);
+
+        if self.walker.is_walking() {
+            self.frames.walked(self.walker.travelled() - before, anim);
+        } else {
+            self.frames.rested(anim);
+        }
+    }
+
+    /// Frame cursor for whichever animation is playing.
+    fn frame_idx(&self) -> usize {
+        self.frames.current(self.walker.is_walking())
     }
 
     fn erase(&mut self, out: &mut impl Write, renderer_kind: RendererKind, kitty: &mut KittyRenderer) {
@@ -190,26 +209,25 @@ impl PetActor {
         let is_walk = self.walker.is_walking();
         let flip    = self.walker.facing_left();
 
+        let frame = self.frame_idx();
+
         match renderer_kind {
             RendererKind::Unicode => {
                 if let Some(uf) = &self.uframes {
-                    let _ = unicode::draw_frame(
-                        out, uf.get(is_walk, flip, self.frame_idx), col, row,
-                    );
+                    let _ = unicode::draw_frame(out, uf.get(is_walk, flip, frame), col, row);
                 }
             }
             RendererKind::Iterm2 => {
                 if let Some(iframes) = &self.iframes {
-                    let encoded = iframes.get(is_walk, flip, self.frame_idx);
+                    let encoded = iframes.get(is_walk, flip, frame);
                     let _ = iterm2::draw_frame(out, encoded, col, row);
                 }
             }
             RendererKind::Kitty => {
                 let n = if is_walk { self.walk_frames } else { self.idle_frames };
                 if n > 0 {
-                    let id = image_id(
-                        self.species_id, self.shiny, is_walk, flip, self.frame_idx % n,
-                    );
+                    let id =
+                        image_id(self.species_id, self.shiny, is_walk, flip, frame % n);
                     let _ = kitty.place(self.placement, id, col, row, out);
                 }
             }
@@ -261,6 +279,24 @@ pub async fn run(renderer_kind: RendererKind) -> Result<()> {
         _ => renderer::sprite_cells(pets.size),
     };
 
+    let anim = AnimPace::from_config(&pets);
+    // Anchoring to the prompt means following it: shell integration rewrites
+    // this file on every prompt, and it is only read a few times a second.
+    let prompt_source = PromptRow::new(pets.anchor);
+    let mut prompt_row = prompt_source.read();
+    debug_log(&format!(
+        "start: renderer={renderer_kind:?} anchor={} movement={} size={}x{} speed={} anim={} \
+         tty={:?} prompt_file={:?} prompt_row={prompt_row}",
+        pets.anchor.as_str(),
+        pets.movement.as_str(),
+        sprite_cols,
+        sprite_rows,
+        pets.speed,
+        pets.anim,
+        tty_name(),
+        prompt_source.path,
+    ));
+
     let mut rng = SmallRng::from_entropy();
     let mut kitty = KittyRenderer::new(sprite_cols, sprite_rows);
 
@@ -277,6 +313,7 @@ pub async fn run(renderer_kind: RendererKind) -> Result<()> {
             renderer_kind,
             &mut kitty,
             &mut out,
+            prompt_row,
         ).await;
         actors.push(actor);
     }
@@ -335,9 +372,22 @@ pub async fn run(renderer_kind: RendererKind) -> Result<()> {
             continue;
         }
 
+        // Follow the prompt, if we are anchored to it. Twice a second is plenty
+        // and costs one small file read.
+        if ticks % 4 == 0 {
+            let latest = prompt_source.read();
+            if latest != prompt_row {
+                debug_log(&format!("prompt row {prompt_row} -> {latest}"));
+                prompt_row = latest;
+                for a in &mut actors {
+                    a.walker.set_prompt_row(prompt_row);
+                }
+            }
+        }
+
         // Advance all walkers
         for a in &mut actors {
-            a.tick(&mut rng);
+            a.tick(&mut rng, &anim);
         }
 
         save_cursor(&mut out)?;
@@ -368,6 +418,255 @@ pub async fn run(renderer_kind: RendererKind) -> Result<()> {
     out.flush()?;
 
     Ok(())
+}
+
+// ── Animation pacing ──────────────────────────────────────────────────────────
+
+/// Columns a pet covers per walk frame at `anim = 1.0`. Chosen so a default-speed
+/// pet lands close to the sprite sheet's native 8 fps, which is what the frames
+/// were drawn for.
+const BASE_STRIDE: f32 = 0.35;
+/// Ticks per idle frame at `anim = 1.0` — a resting pet breathes, it does not
+/// vibrate.
+const BASE_IDLE_TICKS: f32 = 3.0;
+
+struct AnimPace {
+    /// Columns of travel per walk frame.
+    stride: f32,
+    /// Ticks per idle frame.
+    idle_ticks: u32,
+}
+
+impl AnimPace {
+    fn from_config(pets: &PetsConfig) -> Self {
+        let anim = pets.anim.clamp(*config::ANIM_RANGE.start(), *config::ANIM_RANGE.end());
+        Self {
+            stride: (BASE_STRIDE / anim).max(0.01),
+            idle_ticks: (BASE_IDLE_TICKS / anim).round().max(1.0) as u32,
+        }
+    }
+}
+
+/// Which animation frame a pet is showing.
+///
+/// The walk cycle advances per column travelled, not per tick. That is the
+/// whole trick behind slow pets looking calm: at `speed = 0.05` a pet covers a
+/// column every few seconds and its legs move at that same pace, instead of
+/// flailing at 8 fps while barely sliding.
+#[derive(Default)]
+struct FrameCursor {
+    walk: usize,
+    idle: usize,
+    /// Columns walked since the last walk frame.
+    stride_debt: f32,
+    /// Ticks spent resting since the last idle frame.
+    idle_debt: u32,
+}
+
+impl FrameCursor {
+    fn walked(&mut self, distance: f32, anim: &AnimPace) {
+        self.stride_debt += distance;
+        while self.stride_debt >= anim.stride {
+            self.stride_debt -= anim.stride;
+            self.walk = self.walk.wrapping_add(1);
+        }
+    }
+
+    fn rested(&mut self, anim: &AnimPace) {
+        self.idle_debt += 1;
+        if self.idle_debt >= anim.idle_ticks {
+            self.idle_debt = 0;
+            self.idle = self.idle.wrapping_add(1);
+        }
+    }
+
+    fn current(&self, walking: bool) -> usize {
+        if walking {
+            self.walk
+        } else {
+            self.idle
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::PetsConfig;
+
+    fn pace(anim: f32) -> AnimPace {
+        AnimPace::from_config(&PetsConfig {
+            anim,
+            ..PetsConfig::default()
+        })
+    }
+
+    /// The point of distance-driven frames: a pet that walks half as far moves
+    /// its legs half as much, rather than animating on a wall clock.
+    #[test]
+    fn walk_frames_track_distance_not_time() {
+        let anim = pace(1.0);
+        let mut slow = FrameCursor::default();
+        let mut fast = FrameCursor::default();
+
+        // Same number of ticks, one covering a tenth of the ground.
+        for _ in 0..100 {
+            slow.walked(0.02, &anim);
+            fast.walked(0.20, &anim);
+        }
+
+        assert_eq!(slow.current(true), (100.0 * 0.02 / anim.stride) as usize);
+        assert_eq!(fast.current(true), (100.0 * 0.20 / anim.stride) as usize);
+        assert!(
+            fast.current(true) >= slow.current(true) * 9,
+            "slow={} fast={}",
+            slow.current(true),
+            fast.current(true)
+        );
+    }
+
+    #[test]
+    fn a_crawling_pet_barely_animates() {
+        let anim = pace(1.0);
+        let mut cursor = FrameCursor::default();
+        // `speed = 0.02` is about 0.003 columns per tick.
+        for _ in 0..80 {
+            cursor.walked(0.003, &anim);
+        }
+        assert_eq!(
+            cursor.current(true),
+            0,
+            "a pet creeping for 10 seconds should not have finished a stride"
+        );
+    }
+
+    #[test]
+    fn anim_multiplier_scales_leg_speed() {
+        let (calm, busy) = (pace(0.5), pace(2.0));
+        assert!(calm.stride > busy.stride, "lower anim must need more travel per frame");
+
+        let mut calm_cursor = FrameCursor::default();
+        let mut busy_cursor = FrameCursor::default();
+        for _ in 0..100 {
+            calm_cursor.walked(0.1, &calm);
+            busy_cursor.walked(0.1, &busy);
+        }
+        assert!(
+            busy_cursor.current(true) > calm_cursor.current(true),
+            "calm={} busy={}",
+            calm_cursor.current(true),
+            busy_cursor.current(true)
+        );
+    }
+
+    #[test]
+    fn idle_frames_advance_on_a_slow_clock() {
+        let anim = pace(1.0);
+        let mut cursor = FrameCursor::default();
+        for _ in 0..anim.idle_ticks {
+            cursor.rested(&anim);
+        }
+        assert_eq!(cursor.current(false), 1);
+        // Resting must not disturb the walk cycle.
+        assert_eq!(cursor.current(true), 0);
+    }
+
+    #[test]
+    fn walk_and_idle_cursors_are_independent() {
+        let anim = pace(1.0);
+        let mut cursor = FrameCursor::default();
+        // Deliberately not an exact multiple of the stride: asserting on a
+        // float boundary would make this test about rounding, not independence.
+        cursor.walked(anim.stride * 3.5, &anim);
+        for _ in 0..(anim.idle_ticks * 2) {
+            cursor.rested(&anim);
+        }
+        assert_eq!(cursor.current(true), 3);
+        assert_eq!(cursor.current(false), 2);
+    }
+}
+
+// ── Diagnostics ───────────────────────────────────────────────────────────────
+
+/// The daemon runs detached with stdout and stderr on `/dev/null`, so when it
+/// misbehaves there is nothing to read. `PETCLI_DEBUG=1` appends a line per
+/// interesting event to `daemon.log` in the data directory instead.
+fn debug_log(msg: &str) {
+    if std::env::var_os("PETCLI_DEBUG").is_none() {
+        return;
+    }
+    let Ok(dir) = persist::data_dir() else { return };
+    let _ = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("daemon.log"))
+        .and_then(|mut f| writeln!(f, "{msg}"));
+}
+
+// ── Prompt tracking ───────────────────────────────────────────────────────────
+
+/// Reads the prompt row that shell integration writes for this terminal.
+/// Absent file, unreadable value, or a non-prompt anchor all mean "row 0",
+/// i.e. "unknown" — the walker treats that as anchoring to the top.
+struct PromptRow {
+    path: Option<std::path::PathBuf>,
+}
+
+impl PromptRow {
+    fn new(anchor: config::Anchor) -> Self {
+        if anchor != config::Anchor::Prompt {
+            return Self { path: None };
+        }
+        Self {
+            path: tty_name().and_then(|tty| persist::prompt_row_path(&tty).ok()),
+        }
+    }
+
+    /// The first row *below* the prompt, zero-based, or 0 when unknown.
+    fn read(&self) -> u16 {
+        let Some(path) = &self.path else { return 0 };
+        let Ok(raw) = std::fs::read_to_string(path) else { return 0 };
+        // The shell reports a 1-based row; the row under it is the same number
+        // once converted to zero-based indexing.
+        raw.trim().parse::<u16>().unwrap_or(0)
+    }
+}
+
+/// Name of the terminal we are drawing on, e.g. `/dev/ttys003`.
+///
+/// `ttyname()` on a descriptor opened from `/dev/tty` answers `"/dev/tty"` — the
+/// path we opened, not the device behind it — which would have us watching a
+/// prompt file no shell ever writes. The parent process still had the real
+/// terminal on its stdio when it spawned us, so it passes the resolved name
+/// down; this is only the fallback.
+#[cfg(unix)]
+fn tty_name() -> Option<String> {
+    if let Some(name) = std::env::var_os("PETCLI_TTY") {
+        let name = name.to_string_lossy().into_owned();
+        if !name.is_empty() {
+            return Some(name);
+        }
+    }
+    resolve_tty_name(libc::STDIN_FILENO)
+}
+
+/// `ttyname()` for a descriptor that really is a terminal.
+#[cfg(unix)]
+pub fn resolve_tty_name(fd: i32) -> Option<String> {
+    if unsafe { libc::isatty(fd) } != 1 {
+        return None;
+    }
+    let name = unsafe { libc::ttyname(fd) };
+    if name.is_null() {
+        return None;
+    }
+    let name = unsafe { std::ffi::CStr::from_ptr(name) };
+    Some(name.to_string_lossy().into_owned())
+}
+
+#[cfg(not(unix))]
+fn tty_name() -> Option<String> {
+    None
 }
 
 // ── Terminal helpers ──────────────────────────────────────────────────────────

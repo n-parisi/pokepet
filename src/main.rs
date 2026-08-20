@@ -79,20 +79,22 @@ async fn main() -> Result<()> {
         }
 
         Some(Commands::Config { key, value }) => {
-            let mut cfg = config::load();
             match (key, value) {
                 // Bare `petcli config` → show every setting
-                (None, _) => commands::show_config(&cfg),
+                (None, _) => commands::show_config(&config::load()),
                 // `petcli config speed` → show just that one
-                (Some(key), None) => commands::show_config_key(&cfg, &key)?,
+                (Some(key), None) => commands::show_config_key(&config::load(), &key)?,
                 // `petcli config speed 0.5` → validate, save, apply live
                 (Some(key), Some(value)) => {
+                    let mut cfg = config::load_for_edit()?;
                     commands::set_config(&mut cfg, &key, &value)?;
                     config::save(&cfg)?;
                     run::restart_if_running(&party, renderer_kind).await?;
                 }
             }
         }
+
+        Some(Commands::ShellInit { shell }) => commands::shell_init(shell.as_deref())?,
 
         Some(Commands::Stop) => {
             run::stop()?;

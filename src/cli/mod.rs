@@ -36,6 +36,11 @@ pub enum Commands {
         /// New value (omit to show just that setting)
         value: Option<String>,
     },
+    /// Print shell integration that reports your prompt's position (for `anchor = prompt`)
+    ShellInit {
+        /// Shell to emit for: zsh | bash (default: $SHELL)
+        shell: Option<String>,
+    },
     /// Add another Pokemon by name or number (up to 6 walk at once);
     /// with no argument, opens the interactive picker
     Add {
