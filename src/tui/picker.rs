@@ -91,11 +91,23 @@ struct SpriteCache {
     loading: Option<u16>,
     /// Set when the last fetch failed and no current sprite exists.
     failed: bool,
+    /// When the displayed frame last advanced. The event loop spins at ~60fps
+    /// for input responsiveness; animating on that clock ran the sprites about
+    /// seven times too fast.
+    last_frame: std::time::Instant,
 }
+
+/// The sprite sheets are drawn for 8fps, so that is what the preview plays at.
+const PREVIEW_FRAME_MS: u64 = 125;
 
 impl SpriteCache {
     fn new() -> Self {
-        Self { current: None, loading: None, failed: false }
+        Self {
+            current: None,
+            loading: None,
+            failed: false,
+            last_frame: std::time::Instant::now(),
+        }
     }
 
     fn is_loading(&self) -> bool { self.loading.is_some() }
@@ -126,6 +138,10 @@ impl SpriteCache {
     }
 
     fn tick_frame(&mut self) {
+        if self.last_frame.elapsed() < std::time::Duration::from_millis(PREVIEW_FRAME_MS) {
+            return;
+        }
+        self.last_frame = std::time::Instant::now();
         if let Some((_, frame_idx)) = &mut self.current {
             *frame_idx = frame_idx.wrapping_add(1);
         }
@@ -685,4 +701,44 @@ fn render_sprite_preview(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cache_with_sprite() -> SpriteCache {
+        let mut cache = SpriteCache::new();
+        cache.current = Some((SpriteSheet::new(25, false, true, Vec::new(), Vec::new()), 0));
+        cache
+    }
+
+    /// The event loop polls at ~60fps so typing stays responsive. Advancing a
+    /// frame per poll ran the preview about seven times faster than the sprite
+    /// sheets were drawn for.
+    #[test]
+    fn preview_animation_is_paced_not_tied_to_the_event_loop() {
+        let mut cache = cache_with_sprite();
+        for _ in 0..200 {
+            cache.tick_frame();
+        }
+        assert_eq!(
+            cache.frame_idx(),
+            0,
+            "200 event-loop iterations should not advance a frame on their own"
+        );
+    }
+
+    #[test]
+    fn preview_animation_advances_once_per_frame_interval() {
+        let mut cache = cache_with_sprite();
+        cache.last_frame = std::time::Instant::now()
+            - std::time::Duration::from_millis(PREVIEW_FRAME_MS + 5);
+        cache.tick_frame();
+        assert_eq!(cache.frame_idx(), 1);
+
+        // Immediately after, it must hold: the clock has not moved on again.
+        cache.tick_frame();
+        assert_eq!(cache.frame_idx(), 1);
+    }
 }

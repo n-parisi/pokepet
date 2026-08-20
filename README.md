@@ -29,8 +29,8 @@ petcli stop       # remove all pets
 | Non-destructive | Outside a multiplexer, sprites float *above* your text and erase without touching it |
 | tmux-aware | Graphics are wrapped in DCS passthrough and positioned with Unicode placeholders |
 | Configurable | Speed, sprite size, and free-roam vs walking the bottom — see [Settings](#settings) |
-| Behaviour | Pets turn around on their own, stop to idle, and stand at varying depths |
-| Prompt-aware | With shell integration, pets walk below your prompt and follow it down the screen |
+| Behaviour | Pets turn around on their own, and stop to face you — the pack's idle art is front-facing |
+| Placement | Anchored top or bottom, with a row offset so they sit where you want |
 
 ---
 
@@ -105,7 +105,6 @@ petcli remove <n>                    # remove the nth pet shown by `status`
 petcli pokemon                       # list all 493 available Pokemon
 petcli reset                         # wipe the party
 petcli config [key] [value]          # show or change settings
-petcli shell-init [zsh|bash]         # print shell integration for `anchor = prompt`
 petcli stop                          # stop the daemon and clear pets from the screen
 ```
 
@@ -127,7 +126,8 @@ petcli config speed 0.5              # set one; a running daemon restarts itself
 | `size` | `10` | 4–40 | Sprite width in cells. Height is derived from the terminal's cell aspect so sprites stay square |
 | `depth` | `3` | 1–6 | `ground` mode only: how many rows deep the walkable strip is, so a party stands at varying depths instead of in one line. `1` pins everyone to a single line |
 | `anim` | `1.0` | 0.1–3.0 | How busy the legs look. The walk cycle is driven by distance walked, so it already slows down with `speed`; this scales it further |
-| `anchor` | `bottom` | `bottom`, `top`, `prompt` | Which edge the pets belong to. `prompt` keeps them below your shell prompt — see below |
+| `anchor` | `bottom` | `bottom`, `top` | Which edge the pets walk along |
+| `offset` | `0` | 0–20 | Rows in from that edge: lifts pets off the bottom, or pushes them down from the top |
 
 Settings live in `$XDG_CONFIG_HOME/petcli/config.toml`, defaulting to
 `~/.config/petcli/config.toml` — including on macOS, since a file you edit by
@@ -138,34 +138,23 @@ A file that fails to parse is never silently overwritten: `petcli config <key>
 
 ```toml
 [pets]
-speed = 0.1
+speed = 1.2
 movement = "ground"
-size = 10
+size = 8
 depth = 1
-anim = 0.5
-anchor = "prompt"
+anim = 0.2
+anchor = "bottom"
+offset = 2
 ```
 
-### Keeping pets off your prompt
+### Placing the pets
 
-`anchor = bottom` puts pets exactly where your prompt usually sits. `top` moves
-them out of the way entirely. `prompt` is the good one: pets walk in the empty
-space *below* the prompt and follow it down the screen as you run commands.
+`anchor` picks an edge and `offset` nudges them in from it, so
+`bottom` + `offset = 2` keeps a party two rows clear of your prompt while
+`top` + `offset = 1` tucks them under the first line of output.
 
-That needs the shell to say where its prompt is, which is one line in your rc:
-
-```bash
-eval "$(petcli shell-init zsh)"    # or: bash
-```
-
-The hook asks the terminal for the cursor row on each prompt (CPR, `ESC[6n`),
-adds the height of your prompt so multi-line prompts like starship's report
-their *last* line, and writes the number to a small per-terminal file that the
-daemon reads twice a second. No polling of your shell, no wrapper process.
-
-Without the hook, `prompt` behaves like `top`. It also falls back to `top`
-whenever the prompt has reached the bottom of the screen and there is genuinely
-no room underneath it.
+Timings are specified in seconds and converted using the daemon's frame rate,
+so changing the frame rate cannot silently rescale how often pets stop or turn.
 
 ---
 

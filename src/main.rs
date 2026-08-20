@@ -94,8 +94,6 @@ async fn main() -> Result<()> {
             }
         }
 
-        Some(Commands::ShellInit { shell }) => commands::shell_init(shell.as_deref())?,
-
         Some(Commands::Stop) => {
             run::stop()?;
         }

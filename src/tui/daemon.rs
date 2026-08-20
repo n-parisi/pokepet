@@ -12,7 +12,7 @@ use anyhow::Result;
 use rand::{rngs::SmallRng, SeedableRng};
 
 use crate::{
-    animation::walk::Walker,
+    animation::walk::{Walker, WalkerConfig},
     config::{self, PetsConfig},
     renderer::{
         self,
@@ -84,11 +84,11 @@ impl PetActor {
         sprite_cols: u16,
         sprite_rows: u16,
         pets: &PetsConfig,
+        walk_cfg: WalkerConfig,
         rng: &mut SmallRng,
         renderer_kind: RendererKind,
         kitty: &mut KittyRenderer,
         out: &mut impl Write,
-        prompt_row: u16,
     ) -> Self {
         let sheet = sprite::load_sheet(species_id, shiny).await.ok();
 
@@ -125,7 +125,10 @@ impl PetActor {
                 let scale = kitty.integer_scale(s.pixel_size(), pets.size);
                 for &is_walk in &[false, true] {
                     let frames = if is_walk { s.walk_frames() } else { s.idle_frames() };
-                    for &flip in &[false, true] {
+                    // Idle is the pack's front-facing pose, so it is never
+                    // mirrored — only the walk cycle needs a flipped copy.
+                    let flips: &[bool] = if is_walk { &[false, true] } else { &[false] };
+                    for &flip in flips {
                         for (i, frame) in frames.iter().take(kitty::MAX_FRAMES).enumerate() {
                             if let Ok((c, r)) = kitty.upload(
                                 image_id(s.species_id, s.shiny, is_walk, flip, i),
@@ -143,18 +146,7 @@ impl PetActor {
         }
 
         // Stagger starting positions so they don't all stack up
-        let walker = Walker::new(
-            cols,
-            rows,
-            sprite_cols,
-            sprite_rows,
-            pets.movement,
-            pets.anchor,
-            pets.speed,
-            pets.depth,
-            prompt_row,
-            rng,
-        );
+        let walker = Walker::new(cols, rows, sprite_cols, sprite_rows, walk_cfg, rng);
 
         Self {
             species_id,
@@ -239,8 +231,10 @@ impl PetActor {
         let col     = self.walker.col();
         let row     = self.walker.row();
         let is_walk = self.walker.is_walking();
-        // Mirror only when the artwork faces the wrong way for our heading.
-        let flip    = self.walker.facing_left() == self.faces_right;
+        // Mirror only while walking, and only when the artwork faces the wrong
+        // way for our heading. A resting pet plays the front-facing idle pose,
+        // which has no meaningful direction to mirror.
+        let flip    = is_walk && (self.walker.facing_left() == self.faces_right);
 
         let frame = self.frame_idx();
 
@@ -330,21 +324,20 @@ pub async fn run(renderer_kind: RendererKind) -> Result<()> {
     };
 
     let anim = AnimPace::from_config(&pets);
-    // Anchoring to the prompt means following it: shell integration rewrites
-    // this file on every prompt, and it is only read a few times a second.
-    let prompt_source = PromptRow::new(pets.anchor);
-    let mut prompt_row = prompt_source.read();
+
+    let walk_cfg = WalkerConfig::new(&pets, 1000.0 / FRAME_MS as f32);
     debug_log(&format!(
-        "start: renderer={renderer_kind:?} anchor={} movement={} size={}x{} speed={} anim={} \
-         tty={:?} prompt_file={:?} prompt_row={prompt_row}",
+        "start: renderer={renderer_kind:?} anchor={} offset={} movement={} size={}x{} \
+         speed={} anim={} cell={}x{}",
         pets.anchor.as_str(),
+        pets.offset,
         pets.movement.as_str(),
         sprite_cols,
         sprite_rows,
         pets.speed,
         pets.anim,
-        tty_name(),
-        prompt_source.path,
+        cell.0,
+        cell.1,
     ));
 
     let mut rng = SmallRng::from_entropy();
@@ -359,11 +352,11 @@ pub async fn run(renderer_kind: RendererKind) -> Result<()> {
             cols, rows,
             sprite_cols, sprite_rows,
             &pets,
+            walk_cfg,
             &mut rng,
             renderer_kind,
             &mut kitty,
             &mut out,
-            prompt_row,
         ).await;
         actors.push(actor);
     }
@@ -429,25 +422,18 @@ pub async fn run(renderer_kind: RendererKind) -> Result<()> {
             if let Some(a) = actors.first() {
                 let (x_px, _) = a.sub_cell_offset(cell);
                 debug_log(&format!(
-                    "motion: x={:.3} col={} x_px={x_px} walking={} frame={}",
+                    "motion: x={:.3} col={} x_px={x_px} row={} term={}x{} sprite={}x{} \
+                     walking={} frame={}",
                     a.walker.x,
                     a.walker.col(),
+                    a.walker.row(),
+                    cols,
+                    rows,
+                    a.sprite_cols,
+                    a.sprite_rows,
                     a.walker.is_walking(),
                     a.frame_idx(),
                 ));
-            }
-        }
-
-        // Follow the prompt, if we are anchored to it. Twice a second is plenty
-        // and costs one small file read.
-        if ticks % 4 == 0 {
-            let latest = prompt_source.read();
-            if latest != prompt_row {
-                debug_log(&format!("prompt row {prompt_row} -> {latest}"));
-                prompt_row = latest;
-                for a in &mut actors {
-                    a.walker.set_prompt_row(prompt_row);
-                }
             }
         }
 
@@ -674,72 +660,6 @@ fn debug_log(msg: &str) {
         .append(true)
         .open(dir.join("daemon.log"))
         .and_then(|mut f| writeln!(f, "{msg}"));
-}
-
-// ── Prompt tracking ───────────────────────────────────────────────────────────
-
-/// Reads the prompt row that shell integration writes for this terminal.
-/// Absent file, unreadable value, or a non-prompt anchor all mean "row 0",
-/// i.e. "unknown" — the walker treats that as anchoring to the top.
-struct PromptRow {
-    path: Option<std::path::PathBuf>,
-}
-
-impl PromptRow {
-    fn new(anchor: config::Anchor) -> Self {
-        if anchor != config::Anchor::Prompt {
-            return Self { path: None };
-        }
-        Self {
-            path: tty_name().and_then(|tty| persist::prompt_row_path(&tty).ok()),
-        }
-    }
-
-    /// The first row *below* the prompt, zero-based, or 0 when unknown.
-    fn read(&self) -> u16 {
-        let Some(path) = &self.path else { return 0 };
-        let Ok(raw) = std::fs::read_to_string(path) else { return 0 };
-        // The shell reports a 1-based row; the row under it is the same number
-        // once converted to zero-based indexing.
-        raw.trim().parse::<u16>().unwrap_or(0)
-    }
-}
-
-/// Name of the terminal we are drawing on, e.g. `/dev/ttys003`.
-///
-/// `ttyname()` on a descriptor opened from `/dev/tty` answers `"/dev/tty"` — the
-/// path we opened, not the device behind it — which would have us watching a
-/// prompt file no shell ever writes. The parent process still had the real
-/// terminal on its stdio when it spawned us, so it passes the resolved name
-/// down; this is only the fallback.
-#[cfg(unix)]
-fn tty_name() -> Option<String> {
-    if let Some(name) = std::env::var_os("PETCLI_TTY") {
-        let name = name.to_string_lossy().into_owned();
-        if !name.is_empty() {
-            return Some(name);
-        }
-    }
-    resolve_tty_name(libc::STDIN_FILENO)
-}
-
-/// `ttyname()` for a descriptor that really is a terminal.
-#[cfg(unix)]
-pub fn resolve_tty_name(fd: i32) -> Option<String> {
-    if unsafe { libc::isatty(fd) } != 1 {
-        return None;
-    }
-    let name = unsafe { libc::ttyname(fd) };
-    if name.is_null() {
-        return None;
-    }
-    let name = unsafe { std::ffi::CStr::from_ptr(name) };
-    Some(name.to_string_lossy().into_owned())
-}
-
-#[cfg(not(unix))]
-fn tty_name() -> Option<String> {
-    None
 }
 
 // ── Terminal helpers ──────────────────────────────────────────────────────────

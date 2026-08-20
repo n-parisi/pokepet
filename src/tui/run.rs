@@ -92,14 +92,6 @@ pub async fn start(party: Party, renderer_kind: RendererKind, announce: Announce
         .stdout(Stdio::null())
         .stderr(Stdio::null());
 
-    // Our stdout is still the terminal here; the daemon's will be /dev/null, and
-    // `ttyname()` on a `/dev/tty` descriptor cannot recover the device name. So
-    // resolve it now, while we can, for the prompt-tracking file.
-    #[cfg(unix)]
-    if let Some(tty) = crate::tui::daemon::resolve_tty_name(libc::STDOUT_FILENO) {
-        cmd.env("PETCLI_TTY", tty);
-    }
-
     // On Windows, prevent a console window from appearing for the child process
     #[cfg(windows)]
     {

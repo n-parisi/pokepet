@@ -38,9 +38,12 @@ pub struct PetsConfig {
     /// Which edge of the terminal the pets belong to.
     #[serde(default)]
     pub anchor: Anchor,
+    /// Rows in from that edge — down from the top, up from the bottom.
+    #[serde(default)]
+    pub offset: u16,
 }
 
-/// Where the walkable area sits.
+/// Which edge the walkable area sits against.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum Anchor {
@@ -49,10 +52,6 @@ pub enum Anchor {
     Bottom,
     /// Along the top, out of the prompt's way.
     Top,
-    /// Just below the prompt, tracked live via shell integration
-    /// (`petcli shell-init`). Falls back to `top` when the prompt is at the
-    /// bottom of the screen and there is no room underneath it.
-    Prompt,
 }
 
 impl Anchor {
@@ -60,7 +59,6 @@ impl Anchor {
         match s.trim().to_lowercase().as_str() {
             "bottom" => Some(Self::Bottom),
             "top" => Some(Self::Top),
-            "prompt" => Some(Self::Prompt),
             _ => None,
         }
     }
@@ -69,7 +67,6 @@ impl Anchor {
         match self {
             Self::Bottom => "bottom",
             Self::Top => "top",
-            Self::Prompt => "prompt",
         }
     }
 }
@@ -107,6 +104,8 @@ pub const SPEED_RANGE: std::ops::RangeInclusive<f32> = 0.02..=5.0;
 pub const SIZE_RANGE: std::ops::RangeInclusive<u16> = 4..=40;
 pub const DEPTH_RANGE: std::ops::RangeInclusive<u16> = 1..=6;
 pub const ANIM_RANGE: std::ops::RangeInclusive<f32> = 0.1..=3.0;
+/// Offset is in rows, so a couple of lines of breathing room from the edge.
+pub const OFFSET_RANGE: std::ops::RangeInclusive<u16> = 0..=20;
 
 fn default_speed() -> f32 {
     1.0
@@ -133,6 +132,7 @@ impl Default for PetsConfig {
             depth: default_depth(),
             anim: default_anim(),
             anchor: Anchor::default(),
+            offset: 0,
         }
     }
 }

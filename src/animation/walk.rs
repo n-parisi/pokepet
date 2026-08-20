@@ -1,31 +1,72 @@
 use rand::Rng;
 
-use crate::config::{Anchor, Movement};
+use crate::config::{Anchor, Movement, PetsConfig};
 
-/// Base pace in columns per tick, before the user's speed multiplier. At 8 fps
-/// this is roughly 1.2–3.2 columns per second — a stroll, not a screensaver.
-const BASE_SPEED: std::ops::Range<f32> = 0.15..0.40;
+/// Base pace in columns per second, before the user's speed multiplier.
+const BASE_SPEED: std::ops::Range<f32> = 1.2..3.2;
 /// Rows are taller than columns, so vertical travel is scaled down to keep the
 /// apparent speed even in both axes.
 const VERTICAL_SCALE: f32 = 0.5;
-/// Ticks between direction changes: 1.5–8s at 8 fps. Long enough to read as
-/// deliberate walking, short enough that a pet visibly changes its mind.
-const NUDGE_TICKS: std::ops::Range<u32> = 12..64;
+/// Seconds between changes of mind. Long enough to read as deliberate walking,
+/// short enough that a pet visibly decides something.
+const NUDGE_SECS: std::ops::Range<f32> = 1.5..8.0;
+/// How often a change of mind is a stop rather than a turn. Standing still is
+/// what plays the idle animation, which is the pack's front-facing pose — so
+/// this is also how often a pet turns to face you.
+const PAUSE_CHANCE: f64 = 0.45;
+/// Seconds a pet stands still for.
+const PAUSE_SECS: std::ops::Range<f32> = 2.0..5.5;
 /// How often a nudge turns a ground pet around rather than just changing pace.
 const TURN_CHANCE: f64 = 0.65;
 /// How often a ground pet steps to a different depth row.
 const DEPTH_CHANGE_CHANCE: f64 = 0.25;
-/// How often a nudge makes a pet stop and idle instead of walking on. The sprite
-/// sheets ship a separate idle animation; standing still is what plays it.
-const PAUSE_CHANCE: f64 = 0.3;
-/// How long such a breather lasts: 1–3.5s at 8 fps.
-const PAUSE_TICKS: std::ops::Range<u32> = 8..28;
+
+/// Movement settings, resolved into per-tick terms.
+///
+/// Everything the walker measures in ticks is derived from `tick_hz`: these
+/// durations are the design intent, and hard-coding tick counts silently
+/// rescaled all of them the moment the daemon's frame rate changed.
+#[derive(Debug, Clone, Copy)]
+pub struct WalkerConfig {
+    pub movement: Movement,
+    pub anchor: Anchor,
+    pub speed: f32,
+    pub depth: u16,
+    /// Rows in from the anchored edge.
+    pub offset: u16,
+    pub tick_hz: f32,
+}
+
+impl WalkerConfig {
+    pub fn new(pets: &PetsConfig, tick_hz: f32) -> Self {
+        Self {
+            movement: pets.movement,
+            anchor: pets.anchor,
+            speed: pets.speed,
+            depth: pets.depth,
+            offset: pets.offset,
+            tick_hz: tick_hz.max(1.0),
+        }
+    }
+
+    fn ticks(&self, secs: f32) -> u32 {
+        (secs * self.tick_hz).round().max(1.0) as u32
+    }
+
+    fn ticks_in(&self, range: std::ops::Range<f32>, rng: &mut impl Rng) -> u32 {
+        self.ticks(rng.gen_range(range))
+    }
+
+    /// Columns per tick, from columns per second.
+    fn pace(&self, rng: &mut impl Rng) -> f32 {
+        rng.gen_range(BASE_SPEED) * self.speed / self.tick_hz
+    }
+}
 
 /// Pet movement. In [`Movement::Free`] the pet bounces around its play area; in
 /// [`Movement::Ground`] it walks left and right along the area's floor, standing
 /// on one of `depth` rows so a crowd does not end up in a single line. The
-/// [`Anchor`] decides where that play area is — the bottom of the terminal, the
-/// top, or the space below the shell prompt.
+/// [`Anchor`] and `offset` decide where that area is.
 pub struct Walker {
     pub x: f32,
     pub y: f32,
@@ -38,17 +79,10 @@ pub struct Walker {
     sprite_rows: u16,
     term_cols: u16,
     term_rows: u16,
-    mode: Movement,
-    anchor: Anchor,
-    speed: f32,
-    /// First row below the shell prompt, as reported by shell integration.
-    /// Zero means "not known", which makes `Anchor::Prompt` behave like `Top`.
-    prompt_row: u16,
-    /// Ground mode: how many rows deep the walkable strip is.
-    depth: u16,
-    /// Ground mode: which of those rows this pet is standing on (0 = frontmost).
+    cfg: WalkerConfig,
+    /// Ground mode: which depth row this pet stands on (0 = nearest the edge).
     band: u16,
-    /// Ticks until the next direction change.
+    /// Ticks until the next change of mind.
     nudge_ticks: u32,
     /// Ticks left standing still, playing the idle animation.
     pause_ticks: u32,
@@ -58,17 +92,12 @@ pub struct Walker {
 }
 
 impl Walker {
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         term_cols: u16,
         term_rows: u16,
         sprite_cols: u16,
         sprite_rows: u16,
-        mode: Movement,
-        anchor: Anchor,
-        speed: f32,
-        depth: u16,
-        prompt_row: u16,
+        cfg: WalkerConfig,
         rng: &mut impl Rng,
     ) -> Self {
         let mut walker = Self {
@@ -81,20 +110,16 @@ impl Walker {
             sprite_rows,
             term_cols,
             term_rows,
-            mode,
-            anchor,
-            speed: speed.max(0.001),
-            prompt_row,
-            depth: depth.max(1),
+            cfg,
             band: 0,
-            nudge_ticks: rng.gen_range(NUDGE_TICKS),
+            nudge_ticks: cfg.ticks_in(NUDGE_SECS, rng),
             pause_ticks: 0,
             facing_left: false,
         };
 
         walker.x = rng.gen_range(0.0..walker.max_x().max(1.0));
         walker.band = rng.gen_range(0..walker.bands());
-        walker.y = match mode {
+        walker.y = match cfg.movement {
             Movement::Free => {
                 let (top, floor) = (walker.min_y(), walker.max_y());
                 if floor > top {
@@ -108,20 +133,6 @@ impl Walker {
         walker.pick_direction(rng);
         walker.facing_left = walker.dx < 0.0;
         walker
-    }
-
-    /// Shell integration reports where the prompt is; the play area follows it.
-    pub fn set_prompt_row(&mut self, row: u16) {
-        if self.prompt_row == row {
-            return;
-        }
-        self.prompt_row = row;
-        if self.anchor == Anchor::Prompt {
-            self.y = match self.mode {
-                Movement::Ground => self.band_row(),
-                Movement::Free => self.y.clamp(self.min_y(), self.max_y()),
-            };
-        }
     }
 
     /// Total columns walked, which drives the walk cycle.
@@ -151,7 +162,7 @@ impl Walker {
         }
         self.travelled += (self.x - before_x).abs();
 
-        match self.mode {
+        match self.cfg.movement {
             Movement::Free => {
                 if self.y <= min_y {
                     self.y = min_y;
@@ -171,7 +182,7 @@ impl Walker {
 
         if self.nudge_ticks == 0 {
             self.nudge(rng);
-            self.nudge_ticks = rng.gen_range(NUDGE_TICKS);
+            self.nudge_ticks = self.cfg.ticks_in(NUDGE_SECS, rng);
         } else {
             self.nudge_ticks -= 1;
         }
@@ -201,7 +212,7 @@ impl Walker {
         self.term_cols = term_cols;
         self.term_rows = term_rows;
         self.x = self.x.clamp(0.0, self.max_x());
-        self.y = match self.mode {
+        self.y = match self.cfg.movement {
             Movement::Free => self.y.clamp(self.min_y(), self.max_y()),
             Movement::Ground => self.band_row(),
         };
@@ -211,14 +222,14 @@ impl Walker {
     /// pets also step between depth rows instead of pacing one line forever.
     fn nudge(&mut self, rng: &mut impl Rng) {
         if rng.gen_bool(PAUSE_CHANCE) {
-            self.pause_ticks = rng.gen_range(PAUSE_TICKS);
+            self.pause_ticks = self.cfg.ticks_in(PAUSE_SECS, rng);
             return;
         }
 
-        match self.mode {
+        match self.cfg.movement {
             Movement::Free => self.pick_direction(rng),
             Movement::Ground => {
-                let pace = rng.gen_range(BASE_SPEED) * self.speed;
+                let pace = self.cfg.pace(rng);
                 let heading = if rng.gen_bool(TURN_CHANCE) {
                     -self.dx.signum()
                 } else {
@@ -236,8 +247,8 @@ impl Walker {
 
     /// Pick a fresh heading from scratch.
     fn pick_direction(&mut self, rng: &mut impl Rng) {
-        let pace = rng.gen_range(BASE_SPEED) * self.speed;
-        match self.mode {
+        let pace = self.cfg.pace(rng);
+        match self.cfg.movement {
             Movement::Free => {
                 let angle: f32 = rng.gen_range(0.0..std::f32::consts::TAU);
                 self.dx = angle.cos() * pace;
@@ -254,41 +265,25 @@ impl Walker {
     /// play area is too short to give us.
     fn bands(&self) -> u16 {
         let room = (self.max_y() - self.min_y()) as u16 + 1;
-        self.depth.min(room).max(1)
+        self.cfg.depth.min(room).max(1)
     }
 
-    /// Row this pet stands on. Band 0 is the edge the pets are anchored to;
-    /// higher bands sit further "back" — upwards from the bottom, downwards from
-    /// the top or from the prompt.
+    /// Row this pet stands on. Band 0 hugs the anchored edge; higher bands sit
+    /// further "back" — upwards from the bottom, downwards from the top.
     fn band_row(&self) -> f32 {
         let band = f32::from(self.band.min(self.bands().saturating_sub(1)));
-        match self.effective_anchor() {
+        match self.cfg.anchor {
             Anchor::Bottom => self.max_y() - band,
-            Anchor::Top | Anchor::Prompt => (self.min_y() + band).min(self.max_y()),
+            Anchor::Top => (self.min_y() + band).min(self.max_y()),
         }
     }
 
-    /// Topmost row a sprite may occupy: the prompt's next line when anchored to
-    /// the prompt, otherwise the top of the terminal.
+    /// Topmost row a sprite may occupy.
     fn min_y(&self) -> f32 {
-        match self.effective_anchor() {
-            Anchor::Bottom | Anchor::Top => 0.0,
-            Anchor::Prompt => f32::from(self.prompt_row).min(self.max_y()),
-        }
-    }
-
-    /// `Anchor::Prompt` needs both a known prompt row and enough room beneath it
-    /// for a sprite; otherwise the pets would be squeezed onto the prompt they
-    /// are supposed to stay clear of, so they go to the top instead.
-    fn effective_anchor(&self) -> Anchor {
-        if self.anchor != Anchor::Prompt {
-            return self.anchor;
-        }
-        let floor = self.term_rows.saturating_sub(self.sprite_rows.saturating_add(1));
-        if self.prompt_row > 0 && self.prompt_row <= floor {
-            Anchor::Prompt
-        } else {
-            Anchor::Top
+        match self.cfg.anchor {
+            Anchor::Bottom => 0.0,
+            // Offset pushes a top-anchored strip further down the screen.
+            Anchor::Top => f32::from(self.cfg.offset).min(self.max_y()),
         }
     }
 
@@ -296,10 +291,16 @@ impl Walker {
         self.term_cols.saturating_sub(self.sprite_cols) as f32
     }
 
-    /// Bottom limit leaves the last row free for the hint line.
+    /// Bottom row a sprite may occupy: the last line is left for the hint, and
+    /// a bottom-anchored strip is lifted by the offset.
     fn max_y(&self) -> f32 {
-        self.term_rows
-            .saturating_sub(self.sprite_rows.saturating_add(1)) as f32
+        let floor = self
+            .term_rows
+            .saturating_sub(self.sprite_rows.saturating_add(1));
+        match self.cfg.anchor {
+            Anchor::Bottom => f32::from(floor.saturating_sub(self.cfg.offset)),
+            Anchor::Top => f32::from(floor),
+        }
     }
 }
 
@@ -312,46 +313,63 @@ mod tests {
     const ROWS: u16 = 24;
     const SPRITE_W: u16 = 10;
     const SPRITE_H: u16 = 5;
+    const HZ: f32 = 20.0;
     /// Bottom row a sprite can occupy: rows, minus its height, minus the hint row.
     const FLOOR: u16 = ROWS - SPRITE_H - 1;
 
-    fn walker(mode: Movement, speed: f32, depth: u16) -> Walker {
-        anchored(mode, Anchor::Bottom, speed, depth, 0)
+    fn cfg(movement: Movement, anchor: Anchor, speed: f32, depth: u16, offset: u16) -> WalkerConfig {
+        WalkerConfig {
+            movement,
+            anchor,
+            speed,
+            depth,
+            offset,
+            tick_hz: HZ,
+        }
     }
 
-    fn anchored(mode: Movement, anchor: Anchor, speed: f32, depth: u16, prompt_row: u16) -> Walker {
-        // Same seed for every walker so the varied parameter is the only variable.
+    fn walker(movement: Movement, speed: f32, depth: u16) -> Walker {
         let mut rng = SmallRng::seed_from_u64(42);
         Walker::new(
-            COLS, ROWS, SPRITE_W, SPRITE_H, mode, anchor, speed, depth, prompt_row, &mut rng,
+            COLS,
+            ROWS,
+            SPRITE_W,
+            SPRITE_H,
+            cfg(movement, Anchor::Bottom, speed, depth, 0),
+            &mut rng,
+        )
+    }
+
+    fn anchored(anchor: Anchor, offset: u16, depth: u16) -> Walker {
+        let mut rng = SmallRng::seed_from_u64(42);
+        Walker::new(
+            COLS,
+            ROWS,
+            SPRITE_W,
+            SPRITE_H,
+            cfg(Movement::Ground, anchor, 1.0, depth, offset),
+            &mut rng,
         )
     }
 
     /// A terminal wide enough that no wall is ever reached, so any turn must come
     /// from the pet changing its own mind.
-    fn endless(mode: Movement, speed: f32, seed: u64) -> Walker {
+    fn endless(movement: Movement, speed: f32, seed: u64) -> Walker {
         let mut w = Walker::new(
             4000,
             ROWS,
             SPRITE_W,
             SPRITE_H,
-            mode,
-            Anchor::Bottom,
-            speed,
-            1,
-            0,
+            cfg(movement, Anchor::Bottom, speed, 1, 0),
             &mut SmallRng::seed_from_u64(seed),
         );
         w.x = 2000.0;
         w
     }
 
-    /// Distance covered horizontally over `ticks`. Runs in a deliberately huge
-    /// terminal: a wall bounce clamps the position and would swallow exactly the
-    /// travel this measures.
-    fn travel(mode: Movement, speed: f32, ticks: u32) -> f32 {
+    fn travel(movement: Movement, speed: f32, ticks: u32) -> f32 {
         let mut rng = SmallRng::seed_from_u64(7);
-        let mut w = endless(mode, speed, 42);
+        let mut w = endless(movement, speed, 42);
         let mut distance = 0.0;
         let mut prev = w.x;
         for _ in 0..ticks {
@@ -369,49 +387,164 @@ mod tests {
         let fast = travel(Movement::Free, 2.0, 40);
 
         assert!(slow > 0.0, "a pet should still move at half speed");
-        // Same seed, same headings: distance should track the multiplier.
         assert!((normal / slow - 2.0).abs() < 0.01, "slow={slow} normal={normal}");
         assert!((fast / normal - 2.0).abs() < 0.01, "normal={normal} fast={fast}");
     }
 
+    /// Pace is specified per second, so the same settings must cover the same
+    /// ground regardless of the frame rate the daemon happens to run at.
+    #[test]
+    fn distance_per_second_is_independent_of_frame_rate() {
+        let ground = |hz: f32| -> f32 {
+            let mut rng = SmallRng::seed_from_u64(7);
+            let mut w = Walker::new(
+                4000,
+                ROWS,
+                SPRITE_W,
+                SPRITE_H,
+                WalkerConfig {
+                    movement: Movement::Ground,
+                    anchor: Anchor::Bottom,
+                    speed: 1.0,
+                    depth: 1,
+                    offset: 0,
+                    tick_hz: hz,
+                },
+                &mut SmallRng::seed_from_u64(42),
+            );
+            w.x = 2000.0;
+            // One second's worth of ticks, whatever the rate.
+            for _ in 0..(hz as u32) {
+                w.tick(&mut rng);
+            }
+            w.travelled()
+        };
+
+        let (slow_clock, fast_clock) = (ground(8.0), ground(40.0));
+        let ratio = fast_clock / slow_clock;
+        assert!(
+            (ratio - 1.0).abs() < 0.15,
+            "8fps covered {slow_clock}, 40fps covered {fast_clock}"
+        );
+    }
+
+    /// Same for the timers: a pause must last about as long in seconds no matter
+    /// how many ticks that works out to.
+    #[test]
+    fn pause_length_is_independent_of_frame_rate() {
+        let pause_seconds = |hz: f32| -> f32 {
+            let mut rng = SmallRng::seed_from_u64(11);
+            let mut w = Walker::new(
+                COLS,
+                ROWS,
+                SPRITE_W,
+                SPRITE_H,
+                WalkerConfig {
+                    movement: Movement::Ground,
+                    anchor: Anchor::Bottom,
+                    speed: 1.0,
+                    depth: 1,
+                    offset: 0,
+                    tick_hz: hz,
+                },
+                &mut SmallRng::seed_from_u64(3),
+            );
+            let mut guard = 0;
+            while w.is_walking() && guard < 100_000 {
+                w.tick(&mut rng);
+                guard += 1;
+            }
+            let mut paused_ticks = 0;
+            while !w.is_walking() && paused_ticks < 100_000 {
+                w.tick(&mut rng);
+                paused_ticks += 1;
+            }
+            paused_ticks as f32 / hz
+        };
+
+        for hz in [8.0, 20.0, 40.0] {
+            let secs = pause_seconds(hz);
+            assert!(
+                (PAUSE_SECS.start - 0.2..PAUSE_SECS.end + 0.2).contains(&secs),
+                "at {hz}fps a pause lasted {secs}s, outside {PAUSE_SECS:?}"
+            );
+        }
+    }
+
     #[test]
     fn ground_pets_turn_around_without_needing_a_wall() {
-        // Wide terminal so no wall is ever reached: any turn must come from the
-        // pet changing its own mind.
         let mut rng = SmallRng::seed_from_u64(5);
         let mut w = endless(Movement::Ground, 1.0, 1);
         let start_facing = w.facing_left();
 
-        let mut turned_at = None;
-        for tick in 0..240 {
+        let mut turned = false;
+        for _ in 0..(HZ as u32 * 40) {
             w.tick(&mut rng);
             if w.facing_left() != start_facing {
-                turned_at = Some(tick);
+                turned = true;
                 break;
             }
         }
+        assert!(turned, "ground pet never turned around in 40s");
+    }
 
-        let turned_at = turned_at.expect("ground pet never turned around in 30s");
+    #[test]
+    fn pets_pause_to_idle_and_then_carry_on() {
+        let mut rng = SmallRng::seed_from_u64(7);
+        let mut w = walker(Movement::Ground, 1.0, 3);
+        let (mut walked, mut rested) = (false, false);
+        for _ in 0..4000 {
+            w.tick(&mut rng);
+            if w.is_walking() {
+                walked = true;
+            } else {
+                rested = true;
+            }
+        }
+        assert!(rested, "pet never stopped, so the idle animation never plays");
+        assert!(walked, "pet never resumed walking");
+    }
+
+    /// Resting is the front-facing pose, so it should be a decent slice of the
+    /// time — but not so much that the pets look broken.
+    #[test]
+    fn pets_spend_a_reasonable_share_of_time_resting() {
+        let mut rng = SmallRng::seed_from_u64(19);
+        let mut w = walker(Movement::Ground, 1.0, 1);
+        let ticks = HZ as u32 * 600; // ten minutes
+        let mut resting = 0u32;
+        for _ in 0..ticks {
+            w.tick(&mut rng);
+            if !w.is_walking() {
+                resting += 1;
+            }
+        }
+        let share = f64::from(resting) / f64::from(ticks);
         assert!(
-            turned_at <= 160,
-            "first turn took {turned_at} ticks — too long to look alive"
+            (0.15..0.65).contains(&share),
+            "resting {share:.2} of the time is outside the intended range"
         );
     }
 
     #[test]
-    fn ground_pets_face_both_ways_over_time() {
+    fn a_resting_pet_holds_still_and_keeps_facing() {
         let mut rng = SmallRng::seed_from_u64(7);
         let mut w = walker(Movement::Ground, 1.0, 1);
-        let (mut left, mut right) = (0u32, 0u32);
-        for _ in 0..2000 {
+
+        let mut guard = 0;
+        while w.is_walking() && guard < 5000 {
             w.tick(&mut rng);
-            if w.facing_left() {
-                left += 1;
-            } else {
-                right += 1;
-            }
+            guard += 1;
         }
-        assert!(left > 0 && right > 0, "only ever faced one way: l={left} r={right}");
+        assert!(!w.is_walking(), "no pause happened within 5000 ticks");
+
+        let (col, row, facing) = (w.col(), w.row(), w.facing_left());
+        while !w.is_walking() {
+            w.tick(&mut rng);
+            assert_eq!(w.col(), col, "a resting pet drifted sideways");
+            assert_eq!(w.row(), row, "a resting pet drifted vertically");
+            assert_eq!(w.facing_left(), facing, "a resting pet spun around");
+        }
     }
 
     #[test]
@@ -419,7 +552,7 @@ mod tests {
         let mut rng = SmallRng::seed_from_u64(7);
         let mut w = walker(Movement::Ground, 1.0, 3);
         let mut rows = std::collections::HashSet::new();
-        for _ in 0..4000 {
+        for _ in 0..8000 {
             w.tick(&mut rng);
             let row = w.row();
             assert!(
@@ -432,12 +565,45 @@ mod tests {
     }
 
     #[test]
-    fn depth_one_pins_pets_to_the_floor() {
+    fn offset_lifts_a_bottom_anchored_strip() {
         let mut rng = SmallRng::seed_from_u64(7);
-        let mut w = walker(Movement::Ground, 1.0, 1);
+        let mut w = anchored(Anchor::Bottom, 4, 1);
         for _ in 0..500 {
             w.tick(&mut rng);
-            assert_eq!(w.row(), FLOOR, "depth 1 should be a single line");
+            assert_eq!(w.row(), FLOOR - 4, "offset 4 should sit 4 rows off the floor");
+        }
+    }
+
+    #[test]
+    fn offset_pushes_a_top_anchored_strip_down() {
+        let mut rng = SmallRng::seed_from_u64(7);
+        let mut w = anchored(Anchor::Top, 3, 1);
+        for _ in 0..500 {
+            w.tick(&mut rng);
+            assert_eq!(w.row(), 3, "offset 3 should sit 3 rows below the top");
+        }
+    }
+
+    /// An offset bigger than the terminal must not push pets off screen.
+    #[test]
+    fn absurd_offsets_are_clamped() {
+        let mut rng = SmallRng::seed_from_u64(7);
+        for anchor in [Anchor::Bottom, Anchor::Top] {
+            let mut w = anchored(anchor, 20, 3);
+            for _ in 0..500 {
+                w.tick(&mut rng);
+                assert!(w.row() <= FLOOR, "row {} off screen", w.row());
+            }
+        }
+    }
+
+    #[test]
+    fn top_anchor_keeps_pets_off_the_bottom() {
+        let mut rng = SmallRng::seed_from_u64(7);
+        let mut w = anchored(Anchor::Top, 0, 3);
+        for _ in 0..2000 {
+            w.tick(&mut rng);
+            assert!(w.row() < 3, "top-anchored pet wandered to row {}", w.row());
         }
     }
 
@@ -447,7 +613,7 @@ mod tests {
         let mut w = walker(Movement::Free, 1.0, 3);
         let start = w.row();
         let mut moved_vertically = false;
-        for _ in 0..400 {
+        for _ in 0..800 {
             w.tick(&mut rng);
             moved_vertically |= w.row() != start;
         }
@@ -457,9 +623,9 @@ mod tests {
     #[test]
     fn pets_stay_inside_the_terminal() {
         let mut rng = SmallRng::seed_from_u64(11);
-        for mode in [Movement::Free, Movement::Ground] {
-            let mut w = walker(mode, 5.0, 3); // max speed: most likely to overshoot
-            for _ in 0..2000 {
+        for movement in [Movement::Free, Movement::Ground] {
+            let mut w = walker(movement, 5.0, 3);
+            for _ in 0..4000 {
                 w.tick(&mut rng);
                 assert!(w.col() <= COLS - SPRITE_W, "col {} out of bounds", w.col());
                 assert!(w.row() <= FLOOR, "row {} out of bounds", w.row());
@@ -480,46 +646,23 @@ mod tests {
     }
 
     #[test]
-    fn pets_pause_to_idle_and_then_carry_on() {
-        let mut rng = SmallRng::seed_from_u64(7);
-        let mut w = walker(Movement::Ground, 1.0, 3);
-        let (mut walked, mut rested) = (false, false);
-        for _ in 0..2000 {
+    fn depth_is_clamped_by_a_short_terminal() {
+        let mut rng = SmallRng::seed_from_u64(9);
+        let mut w = Walker::new(
+            80,
+            7,
+            SPRITE_W,
+            SPRITE_H,
+            cfg(Movement::Ground, Anchor::Bottom, 1.0, 6, 0),
+            &mut rng,
+        );
+        for _ in 0..500 {
             w.tick(&mut rng);
-            if w.is_walking() {
-                walked = true;
-            } else {
-                rested = true;
-            }
-        }
-        assert!(rested, "pet never stopped, so the idle animation never plays");
-        assert!(walked, "pet never resumed walking");
-    }
-
-    #[test]
-    fn a_resting_pet_holds_still_and_keeps_facing() {
-        let mut rng = SmallRng::seed_from_u64(7);
-        let mut w = walker(Movement::Ground, 1.0, 1);
-
-        // Walk until the first breather starts.
-        let mut guard = 0;
-        while w.is_walking() && guard < 5000 {
-            w.tick(&mut rng);
-            guard += 1;
-        }
-        assert!(!w.is_walking(), "no pause happened within 5000 ticks");
-
-        let (col, row, facing) = (w.col(), w.row(), w.facing_left());
-        while !w.is_walking() {
-            w.tick(&mut rng);
-            assert_eq!(w.col(), col, "a resting pet drifted sideways");
-            assert_eq!(w.row(), row, "a resting pet drifted vertically");
-            assert_eq!(w.facing_left(), facing, "a resting pet spun around");
+            assert!(w.row() <= 7 - SPRITE_H - 1);
         }
     }
 
-    /// Pets share one RNG in the daemon; they must not end up synchronised,
-    /// which is what makes a party look like a marching band.
+    /// Pets share one RNG in the daemon; they must not end up synchronised.
     #[test]
     fn a_crowd_does_not_march_in_lockstep() {
         let mut rng = SmallRng::seed_from_u64(2024);
@@ -530,11 +673,7 @@ mod tests {
                     ROWS,
                     SPRITE_W,
                     SPRITE_H,
-                    Movement::Ground,
-                    Anchor::Bottom,
-                    1.0,
-                    3,
-                    0,
+                    cfg(Movement::Ground, Anchor::Bottom, 1.0, 3, 0),
                     &mut rng,
                 )
             })
@@ -542,7 +681,7 @@ mod tests {
 
         let mut disagreed = false;
         let mut used_rows = std::collections::HashSet::new();
-        for _ in 0..600 {
+        for _ in 0..1200 {
             for w in &mut crowd {
                 w.tick(&mut rng);
                 used_rows.insert(w.row());
@@ -555,100 +694,6 @@ mod tests {
         assert!(used_rows.len() > 1, "the crowd never spread across depth rows");
     }
 
-    /// A short terminal cannot honour a deep strip; pets must not walk off the top.
-    #[test]
-    fn depth_is_clamped_by_a_short_terminal() {
-        let mut rng = SmallRng::seed_from_u64(9);
-        let mut w = Walker::new(
-            80,
-            7,
-            SPRITE_W,
-            SPRITE_H,
-            Movement::Ground,
-            Anchor::Bottom,
-            1.0,
-            6,
-            0,
-            &mut rng,
-        );
-        for _ in 0..500 {
-            w.tick(&mut rng);
-            assert!(w.row() <= 7 - SPRITE_H - 1);
-        }
-    }
-
-    #[test]
-    fn top_anchor_keeps_pets_off_the_prompt() {
-        let mut rng = SmallRng::seed_from_u64(7);
-        let mut w = anchored(Movement::Ground, Anchor::Top, 1.0, 3, 0);
-        for _ in 0..2000 {
-            w.tick(&mut rng);
-            assert!(
-                w.row() < 3,
-                "top-anchored pet wandered down to row {} (strip is 3 deep)",
-                w.row()
-            );
-        }
-    }
-
-    #[test]
-    fn prompt_anchor_walks_below_the_prompt() {
-        let prompt_row = 8; // shell reported its prompt on line 8 (1-based)
-        let mut rng = SmallRng::seed_from_u64(7);
-        let mut w = anchored(Movement::Ground, Anchor::Prompt, 1.0, 3, prompt_row);
-        for _ in 0..2000 {
-            w.tick(&mut rng);
-            assert!(
-                w.row() >= prompt_row,
-                "pet at row {} climbed onto the prompt at {prompt_row}",
-                w.row()
-            );
-            assert!(w.row() <= FLOOR, "pet at row {} fell past the floor", w.row());
-        }
-    }
-
-    #[test]
-    fn prompt_anchor_follows_the_prompt_down_the_screen() {
-        let mut rng = SmallRng::seed_from_u64(7);
-        let mut w = anchored(Movement::Ground, Anchor::Prompt, 1.0, 1, 4);
-        for _ in 0..40 {
-            w.tick(&mut rng);
-        }
-        assert_eq!(w.row(), 4);
-
-        // A command scrolled the prompt further down; the pets should move with it.
-        w.set_prompt_row(11);
-        assert_eq!(w.row(), 11);
-        for _ in 0..40 {
-            w.tick(&mut rng);
-            assert_eq!(w.row(), 11, "pet did not follow the prompt");
-        }
-    }
-
-    /// With the prompt at the very bottom there is no room underneath, so pets
-    /// go to the top rather than sitting on top of the prompt.
-    #[test]
-    fn prompt_anchor_falls_back_to_the_top_when_there_is_no_room() {
-        let mut rng = SmallRng::seed_from_u64(7);
-        let mut w = anchored(Movement::Ground, Anchor::Prompt, 1.0, 1, ROWS - 1);
-        for _ in 0..500 {
-            w.tick(&mut rng);
-            assert_eq!(w.row(), 0, "expected the top strip as a fallback");
-        }
-    }
-
-    /// An unknown prompt row (no shell integration installed) must not park pets
-    /// at row 0 forever *and* must not crash — it behaves like `top`.
-    #[test]
-    fn prompt_anchor_without_shell_integration_behaves_like_top() {
-        let mut rng = SmallRng::seed_from_u64(7);
-        let mut w = anchored(Movement::Ground, Anchor::Prompt, 1.0, 2, 0);
-        for _ in 0..500 {
-            w.tick(&mut rng);
-            assert!(w.row() < 2);
-        }
-    }
-
     #[test]
     fn travelled_tracks_columns_walked() {
         let mut rng = SmallRng::seed_from_u64(7);
@@ -657,7 +702,7 @@ mod tests {
 
         let mut expected = 0.0;
         let mut prev = w.x;
-        for _ in 0..100 {
+        for _ in 0..200 {
             w.tick(&mut rng);
             expected += (w.x - prev).abs();
             prev = w.x;
