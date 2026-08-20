@@ -30,7 +30,7 @@ petcli stop       # remove all pets
 | tmux-aware | Graphics are wrapped in DCS passthrough and positioned with Unicode placeholders |
 | Configurable | Speed, sprite size, and free-roam vs walking the bottom — see [Settings](#settings) |
 | Behaviour | Pets turn around on their own, and stop to face you — the pack's idle art is front-facing |
-| Placement | Anchored top or bottom, with a row offset so they sit where you want |
+| Placement | Four anchors including right-hand corners, with an offset to tune the area |
 
 ---
 
@@ -126,8 +126,8 @@ petcli config speed 0.5              # set one; a running daemon restarts itself
 | `size` | `10` | 4–40 | Sprite width in cells. Height is derived from the terminal's cell aspect so sprites stay square |
 | `depth` | `3` | 1–6 | `ground` mode only: how many rows deep the walkable strip is, so a party stands at varying depths instead of in one line. `1` pins everyone to a single line |
 | `anim` | `1.0` | 0.1–3.0 | How busy the legs look. The walk cycle is driven by distance walked, so it already slows down with `speed`; this scales it further |
-| `anchor` | `bottom` | `bottom`, `top` | Which edge the pets walk along |
-| `offset` | `0` | 0–20 | Rows in from that edge: lifts pets off the bottom, or pushes them down from the top |
+| `anchor` | `bottom` | `bottom`, `top`, `bottom-right`, `top-right` | Which part of the terminal the pets keep to |
+| `offset` | `0` | −40–40 | Full-width anchors: rows in from the edge. Right-hand anchors: columns added to the band's half-width |
 
 Settings live in `$XDG_CONFIG_HOME/petcli/config.toml`, defaulting to
 `~/.config/petcli/config.toml` — including on macOS, since a file you edit by
@@ -143,15 +143,28 @@ movement = "ground"
 size = 8
 depth = 1
 anim = 0.2
-anchor = "bottom"
-offset = 2
+anchor = "bottom-right"
+offset = -10
 ```
 
 ### Placing the pets
 
-`anchor` picks an edge and `offset` nudges them in from it, so
-`bottom` + `offset = 2` keeps a party two rows clear of your prompt while
+`bottom` and `top` use the full width and spend `offset` on rows, so
+`bottom` + `offset = 2` keeps a party two rows clear of your prompt and
 `top` + `offset = 1` tucks them under the first line of output.
+
+`bottom-right` and `top-right` instead confine pets to a band against the right
+edge — half the terminal wide — and spend `offset` on that band's width:
+
+| `offset` | Band on a 100-column terminal |
+|---|---|
+| `0` | right 50 columns |
+| `-20` | right 30 columns |
+| `20` | right 70 columns |
+
+The band never gets narrower than one sprite or wider than the terminal, and it
+does not move the pets off their edge: a `bottom-right` party still walks the
+floor.
 
 Timings are specified in seconds and converted using the daemon's frame rate,
 so changing the frame rate cannot silently rescale how often pets stop or turn.

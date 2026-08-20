@@ -29,9 +29,11 @@ pub enum Commands {
     },
     /// Show all Pokemon currently in your party (with slot numbers)
     Status,
-    /// Show or change settings (speed, movement, size)
+    /// Show or change settings (speed, movement, size, anchor, offset, ...)
+    // `offset` accepts negative values, which clap would otherwise treat as flags.
+    #[command(allow_negative_numbers = true)]
     Config {
-        /// Setting name: speed | movement | size (omit to show all)
+        /// Setting name (omit to show all)
         key: Option<String>,
         /// New value (omit to show just that setting)
         value: Option<String>,

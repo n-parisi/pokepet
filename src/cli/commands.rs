@@ -117,47 +117,52 @@ pub fn reset_party(party: &mut Party) {
 pub fn show_config(cfg: &Config) {
     println!("Settings:");
     println!(
-        "  {:<10} {:<10} pace multiplier ({}-{})",
+        "  {:<10} {:<13} pace multiplier ({}-{})",
         "speed",
         fmt_speed(cfg.pets.speed),
         fmt_speed(*config::SPEED_RANGE.start()),
         fmt_speed(*config::SPEED_RANGE.end()),
     );
     println!(
-        "  {:<10} {:<10} free | ground",
+        "  {:<10} {:<13} free | ground",
         "movement",
         cfg.pets.movement.as_str(),
     );
     println!(
-        "  {:<10} {:<10} sprite width in cells ({}-{})",
+        "  {:<10} {:<13} sprite width in cells ({}-{})",
         "size",
         cfg.pets.size,
         config::SIZE_RANGE.start(),
         config::SIZE_RANGE.end(),
     );
     println!(
-        "  {:<10} {:<10} ground mode: rows deep the strip is ({}-{})",
+        "  {:<10} {:<13} ground mode: rows deep the strip is ({}-{})",
         "depth",
         cfg.pets.depth,
         config::DEPTH_RANGE.start(),
         config::DEPTH_RANGE.end(),
     );
     println!(
-        "  {:<10} {:<10} animation pace multiplier ({}-{})",
+        "  {:<10} {:<13} animation pace multiplier ({}-{})",
         "anim",
         fmt_speed(cfg.pets.anim),
         fmt_speed(*config::ANIM_RANGE.start()),
         fmt_speed(*config::ANIM_RANGE.end()),
     );
     println!(
-        "  {:<10} {:<10} bottom | top",
+        "  {:<10} {:<13} bottom | top | bottom-right | top-right",
         "anchor",
         cfg.pets.anchor.as_str(),
     );
     println!(
-        "  {:<10} {:<10} rows in from the anchor edge ({}-{})",
+        "  {:<10} {:<13} {} ({}..{})",
         "offset",
         cfg.pets.offset,
+        if cfg.pets.anchor.is_right() {
+            "columns added to the half-width band"
+        } else {
+            "rows in from the anchor edge"
+        },
         config::OFFSET_RANGE.start(),
         config::OFFSET_RANGE.end(),
     );
@@ -247,11 +252,18 @@ pub fn set_config(cfg: &mut Config, key: &str, value: &str) -> Result<()> {
             Some(a) => {
                 cfg.pets.anchor = a;
                 println!("anchor set to {}", a.as_str());
+                if a.is_right() {
+                    println!(
+                        "  pets keep to a band on the right; `offset` widens or narrows it"
+                    );
+                }
             }
-            None => bail!("anchor must be `bottom` or `top` (got \"{value}\")"),
+            None => bail!(
+                "anchor must be `bottom`, `top`, `bottom-right` or `top-right` (got \"{value}\")"
+            ),
         },
 
-        "offset" => match value.trim().parse::<u16>() {
+        "offset" => match value.trim().parse::<i16>() {
             Ok(v) if config::OFFSET_RANGE.contains(&v) => {
                 cfg.pets.offset = v;
                 println!("offset set to {v}");

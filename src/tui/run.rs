@@ -34,7 +34,10 @@ pub async fn run(party: Party, renderer_kind: RendererKind) -> Result<()> {
 
 pub async fn start(party: Party, renderer_kind: RendererKind, announce: Announce) -> Result<()> {
     let loud = announce == Announce::Yes;
-    if !io::stdout().is_terminal() {
+    // Only a user asking for pets needs an interactive stdout. Picking up a
+    // settings change must not fail just because output is piped somewhere —
+    // the daemon draws on /dev/tty, not on our stdout.
+    if loud && !io::stdout().is_terminal() {
         anyhow::bail!("petcli requires an interactive terminal.");
     }
 

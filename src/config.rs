@@ -38,27 +38,38 @@ pub struct PetsConfig {
     /// Which edge of the terminal the pets belong to.
     #[serde(default)]
     pub anchor: Anchor,
-    /// Rows in from that edge — down from the top, up from the bottom.
+    /// What `offset` adjusts depends on the anchor: see [`Anchor`].
     #[serde(default)]
-    pub offset: u16,
+    pub offset: i16,
 }
 
-/// Which edge the walkable area sits against.
+/// Which part of the terminal the pets keep to.
+///
+/// The full-width anchors use the whole width and spend `offset` on the
+/// vertical: rows in from their edge. The right-hand anchors instead confine
+/// pets to a band against the right edge — half the terminal by default — and
+/// spend `offset` on that band's width, so it can be widened or narrowed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "kebab-case")]
 pub enum Anchor {
-    /// Along the bottom of the terminal — where your prompt usually is.
+    /// Full width, along the bottom — where your prompt usually is.
     #[default]
     Bottom,
-    /// Along the top, out of the prompt's way.
+    /// Full width, along the top.
     Top,
+    /// Bottom right corner, in a band half the terminal wide.
+    BottomRight,
+    /// Top right corner, in a band half the terminal wide.
+    TopRight,
 }
 
 impl Anchor {
     pub fn parse(s: &str) -> Option<Self> {
-        match s.trim().to_lowercase().as_str() {
+        match s.trim().to_lowercase().replace('_', "-").as_str() {
             "bottom" => Some(Self::Bottom),
             "top" => Some(Self::Top),
+            "bottom-right" => Some(Self::BottomRight),
+            "top-right" => Some(Self::TopRight),
             _ => None,
         }
     }
@@ -67,7 +78,19 @@ impl Anchor {
         match self {
             Self::Bottom => "bottom",
             Self::Top => "top",
+            Self::BottomRight => "bottom-right",
+            Self::TopRight => "top-right",
         }
+    }
+
+    /// True for the anchors that sit along the bottom rather than the top.
+    pub fn is_bottom(self) -> bool {
+        matches!(self, Self::Bottom | Self::BottomRight)
+    }
+
+    /// True for the anchors that keep to a band on the right.
+    pub fn is_right(self) -> bool {
+        matches!(self, Self::BottomRight | Self::TopRight)
     }
 }
 
@@ -104,8 +127,9 @@ pub const SPEED_RANGE: std::ops::RangeInclusive<f32> = 0.02..=5.0;
 pub const SIZE_RANGE: std::ops::RangeInclusive<u16> = 4..=40;
 pub const DEPTH_RANGE: std::ops::RangeInclusive<u16> = 1..=6;
 pub const ANIM_RANGE: std::ops::RangeInclusive<f32> = 0.1..=3.0;
-/// Offset is in rows, so a couple of lines of breathing room from the edge.
-pub const OFFSET_RANGE: std::ops::RangeInclusive<u16> = 0..=20;
+/// Offset is in rows for the full-width anchors and in columns for the
+/// right-hand ones, where a negative value narrows the band below half.
+pub const OFFSET_RANGE: std::ops::RangeInclusive<i16> = -40..=40;
 
 fn default_speed() -> f32 {
     1.0

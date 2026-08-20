@@ -32,8 +32,9 @@ pub struct WalkerConfig {
     pub anchor: Anchor,
     pub speed: f32,
     pub depth: u16,
-    /// Rows in from the anchored edge.
-    pub offset: u16,
+    /// Rows in from the anchored edge, or columns of band width for the
+    /// right-hand anchors.
+    pub offset: i16,
     pub tick_hz: f32,
 }
 
@@ -117,7 +118,14 @@ impl Walker {
             facing_left: false,
         };
 
-        walker.x = rng.gen_range(0.0..walker.max_x().max(1.0));
+        // Spawn inside the horizontal band, which is the whole width unless the
+        // anchor confines it.
+        let (spawn_min, spawn_max) = (walker.min_x(), walker.max_x());
+        walker.x = if spawn_max > spawn_min {
+            rng.gen_range(spawn_min..spawn_max)
+        } else {
+            spawn_min
+        };
         walker.band = rng.gen_range(0..walker.bands());
         walker.y = match cfg.movement {
             Movement::Free => {
@@ -151,10 +159,11 @@ impl Walker {
         self.x += self.dx;
         self.y += self.dy;
 
-        let (max_x, max_y, min_y) = (self.max_x(), self.max_y(), self.min_y());
+        let (min_x, max_x) = (self.min_x(), self.max_x());
+        let (max_y, min_y) = (self.max_y(), self.min_y());
 
-        if self.x <= 0.0 {
-            self.x = 0.0;
+        if self.x <= min_x {
+            self.x = min_x;
             self.dx = self.dx.abs();
         } else if self.x >= max_x {
             self.x = max_x;
@@ -272,23 +281,31 @@ impl Walker {
     /// further "back" — upwards from the bottom, downwards from the top.
     fn band_row(&self) -> f32 {
         let band = f32::from(self.band.min(self.bands().saturating_sub(1)));
-        match self.cfg.anchor {
-            Anchor::Bottom => self.max_y() - band,
-            Anchor::Top => (self.min_y() + band).min(self.max_y()),
+        if self.cfg.anchor.is_bottom() {
+            self.max_y() - band
+        } else {
+            (self.min_y() + band).min(self.max_y())
+        }
+    }
+
+    /// Vertical inset from the anchored edge. Only the full-width anchors spend
+    /// `offset` on rows; the right-hand ones spend it on the band's width.
+    fn row_inset(&self) -> u16 {
+        if self.cfg.anchor.is_right() {
+            0
+        } else {
+            self.cfg.offset.max(0) as u16
         }
     }
 
     /// Topmost row a sprite may occupy.
     fn min_y(&self) -> f32 {
-        match self.cfg.anchor {
-            Anchor::Bottom => 0.0,
+        if self.cfg.anchor.is_bottom() {
+            0.0
+        } else {
             // Offset pushes a top-anchored strip further down the screen.
-            Anchor::Top => f32::from(self.cfg.offset).min(self.max_y()),
+            f32::from(self.row_inset()).min(self.max_y())
         }
-    }
-
-    fn max_x(&self) -> f32 {
-        self.term_cols.saturating_sub(self.sprite_cols) as f32
     }
 
     /// Bottom row a sprite may occupy: the last line is left for the hint, and
@@ -297,10 +314,29 @@ impl Walker {
         let floor = self
             .term_rows
             .saturating_sub(self.sprite_rows.saturating_add(1));
-        match self.cfg.anchor {
-            Anchor::Bottom => f32::from(floor.saturating_sub(self.cfg.offset)),
-            Anchor::Top => f32::from(floor),
+        if self.cfg.anchor.is_bottom() {
+            f32::from(floor.saturating_sub(self.row_inset()))
+        } else {
+            f32::from(floor)
         }
+    }
+
+    /// Leftmost column a sprite may occupy. The right-hand anchors keep pets in
+    /// a band against the right edge: half the terminal, widened or narrowed by
+    /// `offset`, and never narrower than a single sprite.
+    fn min_x(&self) -> f32 {
+        if !self.cfg.anchor.is_right() {
+            return 0.0;
+        }
+        let half = i32::from(self.term_cols) / 2;
+        let width = (half + i32::from(self.cfg.offset))
+            .clamp(i32::from(self.sprite_cols), i32::from(self.term_cols));
+        (i32::from(self.term_cols) - width).max(0) as f32
+    }
+
+    fn max_x(&self) -> f32 {
+        let limit = self.term_cols.saturating_sub(self.sprite_cols) as f32;
+        limit.max(self.min_x().min(limit))
     }
 }
 
@@ -317,7 +353,7 @@ mod tests {
     /// Bottom row a sprite can occupy: rows, minus its height, minus the hint row.
     const FLOOR: u16 = ROWS - SPRITE_H - 1;
 
-    fn cfg(movement: Movement, anchor: Anchor, speed: f32, depth: u16, offset: u16) -> WalkerConfig {
+    fn cfg(movement: Movement, anchor: Anchor, speed: f32, depth: u16, offset: i16) -> WalkerConfig {
         WalkerConfig {
             movement,
             anchor,
@@ -340,7 +376,7 @@ mod tests {
         )
     }
 
-    fn anchored(anchor: Anchor, offset: u16, depth: u16) -> Walker {
+    fn anchored(anchor: Anchor, offset: i16, depth: u16) -> Walker {
         let mut rng = SmallRng::seed_from_u64(42);
         Walker::new(
             COLS,
@@ -604,6 +640,82 @@ mod tests {
         for _ in 0..2000 {
             w.tick(&mut rng);
             assert!(w.row() < 3, "top-anchored pet wandered to row {}", w.row());
+        }
+    }
+
+    /// The right-hand anchors trade full width for a band, half the terminal
+    /// wide by default.
+    #[test]
+    fn right_anchors_keep_pets_in_the_right_half() {
+        let mut rng = SmallRng::seed_from_u64(7);
+        for anchor in [Anchor::BottomRight, Anchor::TopRight] {
+            let mut w = anchored(anchor, 0, 1);
+            let left_edge = COLS / 2;
+            for _ in 0..4000 {
+                w.tick(&mut rng);
+                assert!(
+                    w.col() >= left_edge,
+                    "{anchor:?} pet at col {} strayed left of {left_edge}",
+                    w.col()
+                );
+                assert!(w.col() <= COLS - SPRITE_W);
+            }
+        }
+    }
+
+    /// For those anchors `offset` is the band's width, and it has to work in
+    /// both directions.
+    #[test]
+    fn offset_widens_and_narrows_the_right_band() {
+        let leftmost = |offset: i16| -> u16 {
+            let mut rng = SmallRng::seed_from_u64(5);
+            let mut w = anchored(Anchor::BottomRight, offset, 1);
+            let mut min_col = u16::MAX;
+            for _ in 0..6000 {
+                w.tick(&mut rng);
+                min_col = min_col.min(w.col());
+            }
+            min_col
+        };
+
+        let (narrow, half, wide) = (leftmost(-20), leftmost(0), leftmost(20));
+        assert!(
+            narrow > half,
+            "a negative offset should narrow the band: narrow={narrow} half={half}"
+        );
+        assert!(
+            wide < half,
+            "a positive offset should widen the band: wide={wide} half={half}"
+        );
+    }
+
+    /// A band narrower than one sprite, or wider than the terminal, must still
+    /// leave the pet on screen.
+    #[test]
+    fn absurd_band_widths_are_clamped() {
+        let mut rng = SmallRng::seed_from_u64(9);
+        for offset in [-40, 40] {
+            let mut w = anchored(Anchor::BottomRight, offset, 1);
+            for _ in 0..2000 {
+                w.tick(&mut rng);
+                assert!(w.col() <= COLS - SPRITE_W, "col {} off screen", w.col());
+                assert!(w.row() <= FLOOR, "row {} off screen", w.row());
+            }
+        }
+    }
+
+    /// Right-hand anchors spend `offset` on width, so it must not also shift
+    /// them vertically off their edge.
+    #[test]
+    fn right_anchors_ignore_offset_vertically() {
+        let mut rng = SmallRng::seed_from_u64(7);
+        let mut bottom = anchored(Anchor::BottomRight, 15, 1);
+        let mut top = anchored(Anchor::TopRight, 15, 1);
+        for _ in 0..500 {
+            bottom.tick(&mut rng);
+            top.tick(&mut rng);
+            assert_eq!(bottom.row(), FLOOR, "bottom-right should hug the floor");
+            assert_eq!(top.row(), 0, "top-right should hug the top");
         }
     }
 
