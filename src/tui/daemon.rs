@@ -26,10 +26,11 @@ use crate::{
     state::{party::Party, persist, pet::PetStatus},
 };
 
-/// 20 fps. The walk cycle is driven by distance, not by this, so a higher rate
+/// 30 fps. The walk cycle is driven by distance, not by this, so a higher rate
 /// buys smoother motion and quicker recovery when output scrolls a sprite away
-/// — not faster-moving legs.
-const FRAME_MS: u64 = 50;
+/// — not faster-moving legs. It also shortens the window in which anything can
+/// go visibly wrong between two frames.
+const FRAME_MS: u64 = 33;
 
 static RUNNING: AtomicBool = AtomicBool::new(true);
 
@@ -188,10 +189,12 @@ impl PetActor {
 
     fn erase(&mut self, out: &mut impl Write, renderer_kind: RendererKind, kitty: &mut KittyRenderer) {
         match renderer_kind {
-            // Kitty placements float above the text, so erasing is just
-            // withdrawing this pet's placement — no cells are overwritten and
-            // whatever you were reading underneath survives.
-            RendererKind::Kitty => { let _ = kitty.clear(self.placement, out); }
+            // Nothing to do: `place` swaps a placement for its replacement
+            // without ever taking the old one down first. Withdrawing it here
+            // would open a gap the terminal can render as a flash.
+            RendererKind::Kitty => {
+                let _ = kitty;
+            }
             RendererKind::Unicode => {
                 if let (Some(pc), Some(pr)) = (self.prev_col, self.prev_row) {
                     let _ = unicode::clear_frame_sized(
@@ -392,12 +395,16 @@ pub async fn run(renderer_kind: RendererKind) -> Result<()> {
             }
         }
 
-        let now = Instant::now();
-        if now.duration_since(last_tick) < Duration::from_millis(FRAME_MS) {
-            std::thread::sleep(Duration::from_millis(10));
+        // Sleep exactly as long as is left in this frame. A fixed 10ms poll
+        // added up to 10ms of jitter per frame, which is visible as uneven
+        // motion once the frame budget is only 33ms.
+        let frame = Duration::from_millis(FRAME_MS);
+        let elapsed = last_tick.elapsed();
+        if elapsed < frame {
+            std::thread::sleep(frame - elapsed);
             continue;
         }
-        last_tick = now;
+        last_tick = Instant::now();
 
         ticks = ticks.wrapping_add(1);
         if watch_visibility && ticks % 8 == 0 {
@@ -437,6 +444,21 @@ pub async fn run(renderer_kind: RendererKind) -> Result<()> {
             }
         }
 
+        // Escape-stream accounting, once a second. Deletes should be zero while
+        // pets are simply walking: a delete per frame is a gap the terminal can
+        // render, which is what flashing looked like.
+        if renderer_kind == RendererKind::Kitty && ticks % (1000 / FRAME_MS as u32).max(1) == 0 {
+            let t = kitty.take_traffic();
+            debug_log(&format!(
+                "traffic/s: placements={} deletes={} transmits={} bytes={} pets={}",
+                t.placements,
+                t.deletes,
+                t.transmits,
+                t.bytes,
+                actors.len(),
+            ));
+        }
+
         // Advance all walkers
         for a in &mut actors {
             a.tick(&mut rng, &anim);
@@ -445,15 +467,21 @@ pub async fn run(renderer_kind: RendererKind) -> Result<()> {
         save_cursor(&mut out)?;
 
         // Clearing the screen wipes the terminal's image store, and we cannot
-        // read the resulting ENOENT from a background process. Re-sending one
-        // image per frame repopulates everything within about a second.
-        if renderer_kind == RendererKind::Kitty {
+        // read the resulting ENOENT from a background process, so images are
+        // re-sent on a slow rotation. This is insurance, not per-frame work:
+        // one image every few frames still repopulates everything in seconds,
+        // at a fraction of the escape traffic.
+        if renderer_kind == RendererKind::Kitty && ticks % 3 == 0 {
             let _ = kitty.refresh_next(&mut out);
         }
 
-        // Erase all previous positions first (avoids partial overdraw)
-        for a in &mut actors {
-            a.erase(&mut out, renderer_kind, &mut kitty);
+        // Erase previous positions first, so a sprite that moved does not leave
+        // a trail. Kitty placements replace themselves in `draw`, and erasing
+        // them here would be a visible gap rather than a clean swap.
+        if renderer_kind != RendererKind::Kitty {
+            for a in &mut actors {
+                a.erase(&mut out, renderer_kind, &mut kitty);
+            }
         }
         // Draw all at new positions
         for a in &mut actors {

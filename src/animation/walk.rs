@@ -321,6 +321,12 @@ impl Walker {
         }
     }
 
+    /// Rightmost column a sprite may start at. Every horizontal bound derives
+    /// from this, so no band can begin past the edge of the screen.
+    fn x_limit(&self) -> u16 {
+        self.term_cols.saturating_sub(self.sprite_cols)
+    }
+
     /// Leftmost column a sprite may occupy. The right-hand anchors keep pets in
     /// a band against the right edge: half the terminal, widened or narrowed by
     /// `offset`, and never narrower than a single sprite.
@@ -328,15 +334,16 @@ impl Walker {
         if !self.cfg.anchor.is_right() {
             return 0.0;
         }
-        let half = i32::from(self.term_cols) / 2;
-        let width = (half + i32::from(self.cfg.offset))
-            .clamp(i32::from(self.sprite_cols), i32::from(self.term_cols));
-        (i32::from(self.term_cols) - width).max(0) as f32
+        let cols = i32::from(self.term_cols);
+        // A sprite wider than the terminal cannot set the floor for the band's
+        // width, or the bounds cross over and there is no legal position left.
+        let narrowest = i32::from(self.sprite_cols).min(cols);
+        let width = (cols / 2 + i32::from(self.cfg.offset)).clamp(narrowest, cols.max(0));
+        f32::from((cols - width).clamp(0, i32::from(self.x_limit())) as u16)
     }
 
     fn max_x(&self) -> f32 {
-        let limit = self.term_cols.saturating_sub(self.sprite_cols) as f32;
-        limit.max(self.min_x().min(limit))
+        f32::from(self.x_limit())
     }
 }
 
@@ -700,6 +707,35 @@ mod tests {
                 w.tick(&mut rng);
                 assert!(w.col() <= COLS - SPRITE_W, "col {} off screen", w.col());
                 assert!(w.row() <= FLOOR, "row {} off screen", w.row());
+            }
+        }
+    }
+
+    /// A terminal smaller than the sprite is not hypothetical: a pty can report
+    /// no size at all, and the band's bounds must not cross over when it does.
+    #[test]
+    fn a_terminal_smaller_than_the_sprite_does_not_crash() {
+        for anchor in [
+            Anchor::Bottom,
+            Anchor::Top,
+            Anchor::BottomRight,
+            Anchor::TopRight,
+        ] {
+            for (cols, rows) in [(0, 0), (1, 1), (4, 2), (SPRITE_W - 1, SPRITE_H - 1)] {
+                let mut rng = SmallRng::seed_from_u64(3);
+                let mut w = Walker::new(
+                    cols,
+                    rows,
+                    SPRITE_W,
+                    SPRITE_H,
+                    cfg(Movement::Ground, anchor, 1.0, 3, 0),
+                    &mut rng,
+                );
+                for _ in 0..200 {
+                    w.tick(&mut rng);
+                }
+                w.resize(cols, rows);
+                assert_eq!(w.col(), 0, "{anchor:?} at {cols}x{rows} left the screen");
             }
         }
     }

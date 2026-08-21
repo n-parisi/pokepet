@@ -92,6 +92,18 @@ pub struct KittyRenderer {
     placed: HashMap<u32, Placement>,
     seq: Vec<u8>,
     cells: String,
+    /// What we asked the terminal to do, for `PETCLI_DEBUG` accounting. Bytes
+    /// per second is the number that matters: image data dwarfs everything else.
+    traffic: Traffic,
+}
+
+/// Escape-stream accounting. Placements are cheap, transmits are not.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Traffic {
+    pub placements: u32,
+    pub deletes: u32,
+    pub transmits: u32,
+    pub bytes: u64,
 }
 
 impl KittyRenderer {
@@ -117,7 +129,13 @@ impl KittyRenderer {
             placed: HashMap::new(),
             seq: Vec::with_capacity(CHUNK_SIZE + 64),
             cells: String::with_capacity(64),
+            traffic: Traffic::default(),
         }
+    }
+
+    /// Escape traffic since the last call, then reset.
+    pub fn take_traffic(&mut self) -> Traffic {
+        std::mem::take(&mut self.traffic)
     }
 
     /// Prepare and transmit one frame, scaled by `scale` with nearest-neighbour
@@ -147,16 +165,15 @@ impl KittyRenderer {
     /// Show `placement`, replacing whatever it was showing. Always re-emitted,
     /// even when nothing moved: the terminal may have scrolled our placement
     /// away or dropped it entirely since the last frame.
+    ///
+    /// Nothing is ever withdrawn before the replacement is on screen. Deleting
+    /// first leaves a moment with no sprite, and the terminal is free to
+    /// composite a frame in that window — which is exactly what a flash is.
     pub fn place(&mut self, id: u32, target: Placement, out: &mut impl Write) -> Result<()> {
         let prev = self.placed.get(&id).copied();
 
         match self.mode {
             Mode::Direct => {
-                // A placement id belongs to its image, so a frame swap leaves the
-                // old image on screen unless it is retired first.
-                if let Some(prev) = prev.filter(|p| p.image_id != target.image_id) {
-                    self.delete_placement(out, prev.image_id, id)?;
-                }
                 write!(out, "\x1b[{};{}H", target.row + 1, target.col + 1)?;
                 let (x, y) = (
                     target.x_px.min(self.cell.0.saturating_sub(1)),
@@ -169,12 +186,20 @@ impl KittyRenderer {
                     &format!("a=p,i={},p={id},X={x},Y={y},C=1,q=2", target.image_id),
                     &[],
                 )?;
+                // A placement id belongs to its image, so the previous frame's
+                // placement is a separate object and has to be retired — after
+                // the new one is up, so the two overlap rather than gap.
+                if let Some(prev) = prev.filter(|p| p.image_id != target.image_id) {
+                    self.delete_placement(out, prev.image_id, id)?;
+                }
             }
             Mode::Placeholder => {
-                if let Some(prev) = prev.filter(|p| (p.col, p.row) != (target.col, target.row)) {
-                    self.blank_region(out, prev)?;
-                }
+                // Cells are the placement here, so write the new ones first and
+                // then blank only what the new footprint does not already cover.
                 self.write_placeholder_cells(out, target)?;
+                if let Some(prev) = prev.filter(|p| (p.col, p.row) != (target.col, target.row)) {
+                    self.blank_outside(out, prev, target)?;
+                }
             }
         }
 
@@ -184,13 +209,32 @@ impl KittyRenderer {
 
     /// Re-send one image, cycling through them. Cheap insurance against a
     /// terminal that dropped its image store when the screen was cleared.
+    ///
+    /// Images with a live placement are passed over where possible: replacing
+    /// the data under a placement that is on screen makes the terminal drop it
+    /// for a moment. An animating pet leaves the screen on its own as its frames
+    /// cycle, so this costs nothing — but a pet whose sprite has a single frame
+    /// never does, and skipping it forever would leave it permanently invisible
+    /// after a `clear`. So if every image is live, one is refreshed anyway.
     pub fn refresh_next(&mut self, out: &mut impl Write) -> Result<()> {
-        if self.rotation.is_empty() {
-            return Ok(());
+        let mut fallback = None;
+        for _ in 0..self.rotation.len() {
+            let idx = self.next_refresh % self.rotation.len();
+            self.next_refresh = idx + 1;
+            let image_id = self.rotation[idx];
+            if self.placed.values().any(|p| p.image_id == image_id) {
+                fallback = fallback.or(Some(image_id));
+                continue;
+            }
+            return self.resend(image_id, out);
         }
-        self.next_refresh %= self.rotation.len();
-        let image_id = self.rotation[self.next_refresh];
-        self.next_refresh += 1;
+        match fallback {
+            Some(image_id) => self.resend(image_id, out),
+            None => Ok(()),
+        }
+    }
+
+    fn resend(&mut self, image_id: u32, out: &mut impl Write) -> Result<()> {
         if let Some(png) = self.images.get(&image_id).cloned() {
             self.transmit(image_id, &png, out)?;
         }
@@ -343,6 +387,39 @@ impl KittyRenderer {
         Ok(())
     }
 
+    /// Blank the part of `prev` that `keep` does not cover. Cells shared by both
+    /// footprints are left untouched: overwriting them with spaces and then
+    /// re-drawing is what makes a moving sprite flicker under tmux.
+    fn blank_outside(&self, out: &mut impl Write, prev: Placement, keep: Placement) -> Result<()> {
+        let span = |start: u16, len: u16| (start, start.saturating_add(len));
+        let (keep_c0, keep_c1) = span(keep.col, keep.cols);
+        let (keep_r0, keep_r1) = span(keep.row, keep.rows);
+
+        for y in 0..prev.rows {
+            let row = prev.row + y;
+            let covered_row = row >= keep_r0 && row < keep_r1;
+            // Columns of this row that the new footprint does not occupy.
+            let mut runs: [(u16, u16); 2] = [(prev.col, prev.col + prev.cols), (0, 0)];
+            if covered_row {
+                let (p0, p1) = (prev.col, prev.col + prev.cols);
+                runs = [
+                    (p0, p1.min(keep_c0).max(p0)),
+                    (p0.max(keep_c1), p1.max(p0.max(keep_c1))),
+                ];
+            }
+            for (c0, c1) in runs {
+                if c1 <= c0 {
+                    continue;
+                }
+                write!(out, "\x1b[{};{}H", row + 1, c0 + 1)?;
+                for _ in c0..c1 {
+                    out.write_all(b" ")?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn delete_placement(&mut self, out: &mut impl Write, image_id: u32, id: u32) -> Result<()> {
         self.gfx(out, &format!("a=d,d=i,i={image_id},p={id},q=2"), &[])
     }
@@ -354,6 +431,18 @@ impl KittyRenderer {
         self.seq.push(b';');
         self.seq.extend_from_slice(data);
         self.seq.extend_from_slice(b"\x1b\\");
+
+        // Every graphics command goes through here, so this is the one honest
+        // place to account for them.
+        self.traffic.bytes += self.seq.len() as u64;
+        if payload.starts_with("a=p") {
+            self.traffic.placements += 1;
+        } else if payload.starts_with("a=d") {
+            self.traffic.deletes += 1;
+        } else if payload.starts_with("a=t") {
+            self.traffic.transmits += 1;
+        }
+
         tmux::write_escaped(out, &self.seq, self.wrap)
     }
 }
@@ -407,4 +496,160 @@ pub fn image_id(species_id: u16, shiny: bool, is_walk: bool, flip: bool, frame: 
     v = (v << 1) | u32::from(flip);
     v = (v << 4) | (frame as u32 & 0xF);
     v + 1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn frame(px: u32) -> DecodedFrame {
+        DecodedFrame {
+            pixels: RgbaImage::from_pixel(px, px, image::Rgba([255, 200, 0, 255])),
+            delay_ms: 125,
+        }
+    }
+
+    fn at(image_id: u32, col: u16, row: u16) -> Placement {
+        Placement {
+            image_id,
+            cols: 3,
+            rows: 3,
+            col,
+            row,
+            x_px: 0,
+            y_px: 0,
+        }
+    }
+
+    fn direct() -> KittyRenderer {
+        KittyRenderer::with_mode(Mode::Direct, false, (10, 20))
+    }
+
+    /// The flash we chased: a placement that is withdrawn and re-made every
+    /// frame leaves a gap the terminal can composite. Re-placing must be the
+    /// whole operation.
+    #[test]
+    fn moving_a_sprite_never_withdraws_its_placement() {
+        let mut k = direct();
+        let mut out = Vec::new();
+        k.place(1, at(7, 0, 0), &mut out).unwrap();
+
+        let mut moved = Vec::new();
+        k.place(1, at(7, 1, 0), &mut moved).unwrap();
+
+        let s = String::from_utf8_lossy(&moved);
+        assert!(!s.contains("a=d"), "steady-state frame deleted something: {s:?}");
+        assert!(s.contains("a=p,i=7,p=1"), "no placement emitted: {s:?}");
+    }
+
+    /// A frame swap does need the old placement retired, since placement ids
+    /// belong to their image — but only after the new frame is up.
+    #[test]
+    fn a_frame_swap_places_before_it_deletes() {
+        let mut k = direct();
+        let mut out = Vec::new();
+        k.place(1, at(7, 0, 0), &mut out).unwrap();
+
+        let mut swap = Vec::new();
+        k.place(1, at(8, 0, 0), &mut swap).unwrap();
+        let s = String::from_utf8_lossy(&swap);
+
+        let place = s.find("a=p,i=8").expect("new frame not placed");
+        let delete = s.find("a=d,d=i,i=7").expect("old frame not retired");
+        assert!(
+            place < delete,
+            "old frame retired before the new one was up: {s:?}"
+        );
+    }
+
+    /// Re-sending image data under a live placement makes the terminal drop it,
+    /// so the refresh rotation has to step over anything on screen.
+    #[test]
+    fn the_refresh_rotation_skips_images_that_are_on_screen() {
+        let mut k = direct();
+        let mut sink = Vec::new();
+        k.upload(7, &frame(4), false, 1, &mut sink).unwrap();
+        k.upload(8, &frame(4), false, 1, &mut sink).unwrap();
+        k.place(1, at(7, 0, 0), &mut sink).unwrap();
+
+        // Whatever the rotation cursor is, the live image is never re-sent.
+        for _ in 0..4 {
+            let mut out = Vec::new();
+            k.refresh_next(&mut out).unwrap();
+            let s = String::from_utf8_lossy(&out);
+            assert!(
+                !s.contains("a=t,f=100,i=7"),
+                "re-sent data for the image that is on screen: {s:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_refresh_rotation_still_refreshes_idle_images() {
+        let mut k = direct();
+        let mut sink = Vec::new();
+        k.upload(7, &frame(4), false, 1, &mut sink).unwrap();
+        k.upload(8, &frame(4), false, 1, &mut sink).unwrap();
+        k.place(1, at(7, 0, 0), &mut sink).unwrap();
+
+        let mut out = Vec::new();
+        k.refresh_next(&mut out).unwrap();
+        assert!(
+            String::from_utf8_lossy(&out).contains("a=t,f=100,i=8"),
+            "the idle image was never refreshed"
+        );
+    }
+
+    /// Under tmux the cells *are* the placement, so blanking a cell the sprite
+    /// still occupies and re-writing it is a flicker. Only vacated cells go.
+    #[test]
+    fn placeholder_blanks_only_the_cells_the_sprite_left() {
+        let mut k = KittyRenderer::with_mode(Mode::Placeholder, false, (10, 20));
+        let mut out = Vec::new();
+        k.place(1, at(7, 10, 5), &mut out).unwrap();
+
+        let mut moved = Vec::new();
+        k.place(1, at(7, 11, 5), &mut moved).unwrap();
+        let s = String::from_utf8_lossy(&moved);
+
+        // Three rows vacate exactly one column: the old leftmost, at col 10.
+        assert_eq!(s.matches(' ').count(), 3, "blanked more than the vacated column: {s:?}");
+        assert!(s.contains("\x1b[6;11H"), "vacated column not addressed: {s:?}");
+        let cells = s.find('\u{10EEEE}').expect("no placeholder cells written");
+        let blank = s.find("\x1b[6;11H ").expect("no blanking");
+        assert!(cells < blank, "blanked before drawing the replacement: {s:?}");
+    }
+
+    /// A sprite that has not moved must not be blanked at all.
+    #[test]
+    fn placeholder_leaves_a_still_sprite_alone() {
+        let mut k = KittyRenderer::with_mode(Mode::Placeholder, false, (10, 20));
+        let mut out = Vec::new();
+        k.place(1, at(7, 10, 5), &mut out).unwrap();
+
+        let mut again = Vec::new();
+        k.place(1, at(7, 10, 5), &mut again).unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&again).matches(' ').count(),
+            0,
+            "a still sprite was partly blanked"
+        );
+    }
+
+    /// A pet whose sprite is a single frame never leaves the screen, so the
+    /// rotation must still heal it — otherwise a `clear` would erase it for good.
+    #[test]
+    fn a_single_frame_pet_is_refreshed_even_though_it_is_live() {
+        let mut k = direct();
+        let mut sink = Vec::new();
+        k.upload(7, &frame(4), false, 1, &mut sink).unwrap();
+        k.place(1, at(7, 0, 0), &mut sink).unwrap();
+
+        let mut out = Vec::new();
+        k.refresh_next(&mut out).unwrap();
+        assert!(
+            String::from_utf8_lossy(&out).contains("a=t,f=100,i=7"),
+            "the only image was never refreshed, so a clear would be permanent"
+        );
+    }
 }

@@ -279,6 +279,24 @@ distance walked, which is what stops a slow pet from flailing in place, and that
 needs frame-by-frame control. Uploading each frame as a still image also works
 on terminals that implement only the base protocol, Ghostty included.
 
+**Nothing is ever taken down before its replacement is up.** A placement that is
+withdrawn and re-made each frame leaves a gap, and the terminal is free to
+composite a frame inside it — visible as an occasional flash. So a moving pet is
+one placement command per frame and nothing else; a frame swap places the new
+image *first* and retires the old one after; and the periodic re-upload that
+guards against a cleared image store skips any image that is currently on
+screen, because replacing data under a live placement drops it for a moment.
+
+`PETCLI_DEBUG=1` writes `daemon.log` to the data directory, including a
+once-a-second account of the escape stream:
+
+```
+traffic/s: placements=150 deletes=35 transmits=10 bytes=28616 pets=5
+```
+
+At 30 fps with five pets that is one placement per pet per frame, deletes only
+where an animation frame actually changed, and ~29 KiB/s of terminal traffic.
+
 ---
 
 ## Known gaps
@@ -290,12 +308,12 @@ placement strategy*. Outside tmux nothing is overwritten.
 
 **Clearing the screen drops the terminal's image store** — a placement made
 afterwards answers `ENOENT`. A background process cannot safely read replies
-from the tty, so instead one image is re-sent per frame on rotation: everything
-is back within about a second of a `clear`, at the cost of a small amount of
-steady escape traffic.
+from the tty, so images are instead re-sent on a slow rotation, skipping
+whatever is on screen: everything is back within a few seconds of a `clear`, at
+the cost of a small amount of steady escape traffic.
 
 **Scrolling still moves sprites** — placements are anchored to cells, so output
-scrolls them upward with the text. They are re-placed every frame at 20fps,
+scrolls them upward with the text. They are re-placed every frame at 30fps,
 which keeps them visible and roughly in place during a flood of output, but the
 protocol has no viewport-pinned placement to ask for.
 
