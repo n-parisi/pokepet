@@ -2,7 +2,7 @@ use anyhow::{bail, Result};
 
 use crate::{
     config::{self, Anchor, Config, Movement},
-    error::PetcliError,
+    error::PokepetError,
     state::{
         party::Party,
         pet::{Pet, PetStatus},
@@ -22,7 +22,7 @@ pub fn set_pokemon(party: &mut Party, input: &str, shiny: bool) -> Result<()> {
     party.active = 0;
 
     println!(
-        "Set to {}{} — run `petcli` to watch it walk!",
+        "Set to {}{} — run `pokepet` to watch it walk!",
         name,
         if shiny { " ✦ (shiny)" } else { "" }
     );
@@ -37,7 +37,7 @@ pub fn status(party: &Party) {
         .collect();
 
     if alive.is_empty() {
-        println!("No Pokemon walking. Run: petcli set <name>  or  petcli pokemon");
+        println!("No Pokemon walking. Run: pokepet set <name>  or  pokepet pokemon");
         return;
     }
 
@@ -52,7 +52,7 @@ pub fn status(party: &Party) {
         );
     }
     println!();
-    println!("Use `petcli remove <n>` to remove by number.");
+    println!("Use `pokepet remove <n>` to remove by number.");
 }
 
 /// Add a Pokemon to the next free slot (up to 6 total).
@@ -61,8 +61,8 @@ pub fn add_pokemon(party: &mut Party, input: &str, shiny: bool) -> Result<()> {
     let name = pokemon_name(species_id);
 
     party.add_pet(Pet::new_alive(species_id, shiny)).map_err(|e| match e {
-        PetcliError::PartyFull => anyhow::anyhow!(
-            "Already have 6 Pokemon walking. Use `petcli set <name>` to replace, or `petcli remove <n>` to free a slot."
+        PokepetError::PartyFull => anyhow::anyhow!(
+            "Already have 6 Pokemon walking. Use `pokepet set <name>` to replace, or `pokepet remove <n>` to free a slot."
         ),
         e => e.into(),
     })?;
@@ -82,7 +82,7 @@ pub fn remove_pokemon(party: &mut Party, number: usize) -> Result<()> {
 
     if number == 0 || number > alive_slots.len() {
         bail!(
-            "Invalid number {}. You have {} Pokemon (use `petcli status` to see them).",
+            "Invalid number {}. You have {} Pokemon (use `pokepet status` to see them).",
             number,
             alive_slots.len()
         );
@@ -110,7 +110,7 @@ pub fn reset_party(party: &mut Party) {
     party.slots = Default::default();
     party.active = 0;
     println!("Party cleared. All Pokemon removed from your terminal.");
-    println!("Run `petcli pokemon` to add new ones.");
+    println!("Run `pokepet pokemon` to add new ones.");
 }
 
 /// Print every setting with its current value and accepted range.
@@ -167,7 +167,7 @@ pub fn show_config(cfg: &Config) {
         config::OFFSET_RANGE.end(),
     );
     println!();
-    println!("Change with `petcli config <key> <value>`, e.g. `petcli config movement ground`.");
+    println!("Change with `pokepet config <key> <value>`, e.g. `pokepet config movement ground`.");
     println!("Stored in {}", config::path_for_display());
 }
 
@@ -307,8 +307,8 @@ pub fn list_pokemon() {
     }
 
     println!("Usage:");
-    println!("  petcli pokemon          — open TUI picker with live preview");
-    println!("  petcli add <name/num>   — add directly by name or number");
+    println!("  pokepet pokemon          — open TUI picker with live preview");
+    println!("  pokepet add <name/num>   — add directly by name or number");
 }
 
 // ── Internal ──────────────────────────────────────────────────────────────────
@@ -363,7 +363,7 @@ pub fn resolve_species(input: &str) -> Result<u16> {
     match matches.len() {
         1 => Ok(matches[0].0),
         0 => bail!(
-            "Unknown Pokemon {:?}. Run `petcli pokemon` to browse all 493.",
+            "Unknown Pokemon {:?}. Run `pokepet pokemon` to browse all 493.",
             input
         ),
         _ => {

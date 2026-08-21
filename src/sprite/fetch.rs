@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use anyhow::Result;
 
-use crate::error::PetcliError;
+use crate::error::PokepetError;
 use crate::state::persist::sprite_dir;
 
 // vscode-pokemon sprite repo (proper idle + walk GIFs, 8fps, 48×48)
@@ -128,8 +128,8 @@ pub async fn fetch_sprite_pair(
     species_id: u16,
     shiny: bool,
 ) -> Result<(Vec<u8>, Option<Vec<u8>>, bool, SpriteSource)> {
-    if std::env::var("PETCLI_OFFLINE").is_ok() {
-        return Err(PetcliError::Offline.into());
+    if std::env::var("POKEPET_OFFLINE").is_ok() {
+        return Err(PokepetError::Offline.into());
     }
 
     let client = reqwest::Client::builder()
@@ -211,7 +211,7 @@ pub async fn fetch_sprite_pair(
 
     let bytes = get_bytes(&client, &png_url)
         .await
-        .ok_or_else(|| PetcliError::SpriteFetch(format!("no sprite for species {}", species_id)))?;
+        .ok_or_else(|| PokepetError::SpriteFetch(format!("no sprite for species {}", species_id)))?;
 
     std::fs::write(&png_cache, &bytes)?;
     Ok((bytes, None, false, SpriteSource::PokeApi))

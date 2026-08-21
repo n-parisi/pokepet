@@ -38,14 +38,14 @@ pub async fn start(party: Party, renderer_kind: RendererKind, announce: Announce
     // settings change must not fail just because output is piped somewhere —
     // the daemon draws on /dev/tty, not on our stdout.
     if loud && !io::stdout().is_terminal() {
-        anyhow::bail!("petcli requires an interactive terminal.");
+        anyhow::bail!("pokepet requires an interactive terminal.");
     }
 
     // Already running?
     if let Some(pid) = read_pid()? {
         if process_alive(pid) {
             if loud {
-                println!("Pet already running (PID {pid}). Use `petcli stop` to remove it.");
+                println!("Pet already running (PID {pid}). Use `pokepet stop` to remove it.");
             }
             return Ok(());
         }
@@ -63,7 +63,7 @@ pub async fn start(party: Party, renderer_kind: RendererKind, announce: Announce
 
     if alive.is_empty() {
         if loud {
-            println!("No Pokemon set. Run `petcli set <name>` first.");
+            println!("No Pokemon set. Run `pokepet set <name>` first.");
         }
         return Ok(());
     }
@@ -111,7 +111,7 @@ pub async fn start(party: Party, renderer_kind: RendererKind, announce: Announce
     if loud {
         let names: Vec<String> = alive.iter().map(|p| p.display_name()).collect();
         println!("{} now walking in your terminal!", names.join(", "));
-        println!("Run `petcli stop` to remove  |  `petcli add <name>` to add more");
+        println!("Run `pokepet stop` to remove  |  `pokepet add <name>` to add more");
     }
     Ok(())
 }
@@ -210,7 +210,7 @@ fn process_alive(pid: u32) -> bool {
         .output()
         .map(|o| {
             let out = String::from_utf8_lossy(&o.stdout);
-            // tasklist CSV output: "petcli.exe","1234",...
+            // tasklist CSV output: "pokepet.exe","1234",...
             out.contains(&format!("\"{pid}\""))
         })
         .unwrap_or(false)

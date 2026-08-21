@@ -1,5 +1,5 @@
 //! User settings: `config.toml`, read by the daemon at startup and written by
-//! `petcli config <key> <value>`.
+//! `pokepet config <key> <value>`.
 
 use std::path::PathBuf;
 
@@ -168,25 +168,55 @@ fn serialize_speed<S: serde::Serializer>(speed: &f32, ser: S) -> Result<S::Ok, S
     ser.serialize_f64((f64::from(*speed) * 100.0).round() / 100.0)
 }
 
-/// `$XDG_CONFIG_HOME/petcli`, else `~/.config/petcli` — including on macOS,
+/// `$XDG_CONFIG_HOME/pokepet`, else `~/.config/pokepet` — including on macOS,
 /// where the platform default would bury a hand-editable file in
 /// `~/Library/Application Support`. Only non-Unix falls back to the platform
 /// directory. (Saved pets, sprites and the PID file are data, not config, and
 /// stay where the platform puts them.)
 fn config_dir() -> Result<PathBuf> {
+    config_dir_named("pokepet")
+}
+
+fn config_dir_named(app: &str) -> Result<PathBuf> {
     if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
-        return Ok(PathBuf::from(xdg).join("petcli"));
+        return Ok(PathBuf::from(xdg).join(app));
     }
     #[cfg(unix)]
     if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
-        return Ok(PathBuf::from(home).join(".config").join("petcli"));
+        return Ok(PathBuf::from(home).join(".config").join(app));
     }
-    Ok(platform_config_dir()?)
+    platform_config_dir_named(app)
 }
 
 fn platform_config_dir() -> Result<PathBuf> {
-    let dirs = ProjectDirs::from("", "", "petcli").context("could not determine config directory")?;
+    platform_config_dir_named("pokepet")
+}
+
+fn platform_config_dir_named(app: &str) -> Result<PathBuf> {
+    let dirs = ProjectDirs::from("", "", app).context("could not determine config directory")?;
     Ok(dirs.config_dir().to_path_buf())
+}
+
+/// Settings written under the old `petcli` name. Moved rather than copied, so
+/// there is one file to edit afterwards — but never over the top of a config
+/// that already exists here.
+pub fn migrate_legacy_config() -> Result<bool> {
+    let new = config_path()?;
+    if new.exists() {
+        return Ok(false);
+    }
+    for dir in [config_dir_named("petcli")?, platform_config_dir_named("petcli")?] {
+        let old = dir.join("config.toml");
+        if old.exists() {
+            std::fs::rename(&old, &new)
+                .with_context(|| format!("moving {} to {}", old.display(), new.display()))?;
+            // Leaving an empty `petcli` directory behind in ~/.config forever is
+            // just litter; it fails harmlessly if anything else is in there.
+            let _ = std::fs::remove_dir(&dir);
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn config_path() -> Result<PathBuf> {

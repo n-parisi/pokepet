@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::{item::Inventory, pet::Pet};
-use crate::error::PetcliError;
+use crate::error::PokepetError;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Party {
@@ -30,14 +30,14 @@ impl Party {
         self.slots[self.active].as_mut()
     }
 
-    pub fn add_pet(&mut self, pet: Pet) -> Result<usize, PetcliError> {
+    pub fn add_pet(&mut self, pet: Pet) -> Result<usize, PokepetError> {
         for (i, slot) in self.slots.iter_mut().enumerate() {
             if slot.is_none() {
                 *slot = Some(pet);
                 return Ok(i);
             }
         }
-        Err(PetcliError::PartyFull)
+        Err(PokepetError::PartyFull)
     }
 
     pub fn count(&self) -> usize {

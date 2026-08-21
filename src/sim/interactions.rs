@@ -3,7 +3,7 @@ use crate::state::{
     party::Party,
     pet::PetStatus,
 };
-use crate::error::PetcliError;
+use crate::error::PokepetError;
 
 #[derive(Debug)]
 pub enum SimEvent {
@@ -15,8 +15,8 @@ pub enum SimEvent {
 
 const EXP_PER_LEVEL: u32 = 100;
 
-pub fn feed(party: &mut Party) -> Result<SimEvent, PetcliError> {
-    let pet = party.active_pet_mut().ok_or(PetcliError::NoPet)?;
+pub fn feed(party: &mut Party) -> Result<SimEvent, PokepetError> {
+    let pet = party.active_pet_mut().ok_or(PokepetError::NoPet)?;
 
     if let PetStatus::Egg { .. } = &pet.status {
         let hatched = super::egg::step(pet);
@@ -35,8 +35,8 @@ pub fn feed(party: &mut Party) -> Result<SimEvent, PetcliError> {
     Ok(check_level_and_evolution(party))
 }
 
-pub fn pet_pokemon(party: &mut Party) -> Result<SimEvent, PetcliError> {
-    let pet = party.active_pet_mut().ok_or(PetcliError::NoPet)?;
+pub fn pet_pokemon(party: &mut Party) -> Result<SimEvent, PokepetError> {
+    let pet = party.active_pet_mut().ok_or(PokepetError::NoPet)?;
 
     if let PetStatus::Egg { .. } = &pet.status {
         let hatched = super::egg::step(pet);
@@ -55,14 +55,14 @@ pub fn pet_pokemon(party: &mut Party) -> Result<SimEvent, PetcliError> {
     Ok(check_level_and_evolution(party))
 }
 
-pub fn use_item(party: &mut Party, kind: &ItemKind) -> Result<SimEvent, PetcliError> {
+pub fn use_item(party: &mut Party, kind: &ItemKind) -> Result<SimEvent, PokepetError> {
     if !party.inventory.has(kind) {
-        return Err(PetcliError::NoPet); // reuse as "item not available"
+        return Err(PokepetError::NoPet); // reuse as "item not available"
     }
     party.inventory.consume(kind);
 
     let delta = kind.stat_delta();
-    let pet = party.active_pet_mut().ok_or(PetcliError::NoPet)?;
+    let pet = party.active_pet_mut().ok_or(PokepetError::NoPet)?;
     pet.stats.hunger = (pet.stats.hunger + delta.hunger).min(100.0);
     pet.stats.happiness = (pet.stats.happiness + delta.happiness).min(100.0);
     pet.stats.energy = (pet.stats.energy + delta.energy).min(100.0);

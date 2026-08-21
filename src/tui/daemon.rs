@@ -676,10 +676,10 @@ mod tests {
 // ── Diagnostics ───────────────────────────────────────────────────────────────
 
 /// The daemon runs detached with stdout and stderr on `/dev/null`, so when it
-/// misbehaves there is nothing to read. `PETCLI_DEBUG=1` appends a line per
+/// misbehaves there is nothing to read. `POKEPET_DEBUG=1` appends a line per
 /// interesting event to `daemon.log` in the data directory instead.
 fn debug_log(msg: &str) {
-    if std::env::var_os("PETCLI_DEBUG").is_none() {
+    if std::env::var_os("POKEPET_DEBUG").is_none() {
         return;
     }
     let Ok(dir) = persist::data_dir() else { return };
@@ -719,7 +719,7 @@ fn draw_hint(out: &mut impl Write, cols: u16, rows: u16, party: &Party) -> Resul
         names.join(", ")
     };
 
-    let hint = format!("  {}  ·  petcli stop", label);
+    let hint = format!("  {}  ·  pokepet stop", label);
     let w = cols as usize;
     let padded = format!("{:<width$}", hint, width = w);
 

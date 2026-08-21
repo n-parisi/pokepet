@@ -1,15 +1,15 @@
 [package]
-name        = "petcli"
+name        = "pokepet"
 version     = "0.1.0"
 edition     = "2021"
-description = "Animated Pokemon pets living in your terminal"
+description = "Pixel-exact animated Pokemon pets that walk around your terminal"
 license     = "MIT OR Apache-2.0"
-repository  = "https://github.com/drayy/petcli"
-keywords    = ["pokemon", "terminal", "pet", "tui", "animation"]
+repository  = "https://github.com/n-parisi/pokepet"
+keywords    = ["pokemon", "terminal", "pet", "kitty-graphics", "animation"]
 categories  = ["command-line-utilities"]
 
 [[bin]]
-name = "petcli"
+name = "pokepet"
 path = "src/main.rs"
 
 [dependencies]

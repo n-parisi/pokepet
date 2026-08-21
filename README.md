@@ -1,13 +1,13 @@
-# petcli
+# pokepet
 
 Animated Pokemon pets that live in your terminal. Sprites walk freely across the screen while you work — no new window, no alternate screen, just your current terminal.
 
 ```
-petcli add        # open picker → choose a Pokemon → it appears immediately
-petcli stop       # remove all pets
+pokepet add        # open picker → choose a Pokemon → it appears immediately
+pokepet stop       # remove all pets
 ```
 
-> **The gap:** `krabby` shows static Unicode art. `vscode-pokemon` shows animated pixel sprites — but only inside VS Code. **petcli** brings that same animation to any terminal.
+> **The gap:** `krabby` shows static Unicode art. `vscode-pokemon` shows animated pixel sprites — but only inside VS Code. **pokepet** brings that same animation to any terminal.
 
 ---
 
@@ -54,8 +54,8 @@ petcli stop       # remove all pets
 **Requirements:** Rust stable toolchain, internet on first run.
 
 ```bash
-git clone https://github.com/draytht/cli-pokemon
-cd cli-pokemon
+git clone https://github.com/n-parisi/pokepet
+cd pokepet
 cargo install --path . --locked
 ```
 
@@ -70,15 +70,15 @@ On Windows, build in a terminal that supports ANSI escape sequences (Windows Ter
 Open the interactive TUI picker (recommended):
 
 ```bash
-petcli add
+pokepet add
 ```
 
 Or add directly by name or Pokedex number:
 
 ```bash
-petcli add pikachu
-petcli add 25
-petcli add eevee --shiny
+pokepet add pikachu
+pokepet add 25
+pokepet add eevee --shiny
 ```
 
 ### Picker controls
@@ -96,27 +96,27 @@ petcli add eevee --shiny
 ### All commands
 
 ```bash
-petcli                               # start the daemon for the saved party
-petcli add [name|number] [--shiny]   # add a pet (no args = open the picker)
-petcli pick                          # open the picker explicitly
-petcli set <name|number> [--shiny]   # replace the whole party with one Pokemon
-petcli status                        # show current party
-petcli remove <n>                    # remove the nth pet shown by `status`
-petcli pokemon                       # list all 493 available Pokemon
-petcli reset                         # wipe the party
-petcli config [key] [value]          # show or change settings
-petcli stop                          # stop the daemon and clear pets from the screen
+pokepet                               # start the daemon for the saved party
+pokepet add [name|number] [--shiny]   # add a pet (no args = open the picker)
+pokepet pick                          # open the picker explicitly
+pokepet set <name|number> [--shiny]   # replace the whole party with one Pokemon
+pokepet status                        # show current party
+pokepet remove <n>                    # remove the nth pet shown by `status`
+pokepet pokemon                       # list all 493 available Pokemon
+pokepet reset                         # wipe the party
+pokepet config [key] [value]          # show or change settings
+pokepet stop                          # stop the daemon and clear pets from the screen
 ```
 
-`stop` leaves the saved party alone, so a later `petcli` brings the same team
+`stop` leaves the saved party alone, so a later `pokepet` brings the same team
 back. Use `reset` to actually wipe it.
 
 ### Settings
 
 ```bash
-petcli config                        # show every setting and where they are stored
-petcli config speed                  # show one setting
-petcli config speed 0.5              # set one; a running daemon restarts itself
+pokepet config                        # show every setting and where they are stored
+pokepet config speed                  # show one setting
+pokepet config speed 0.5              # set one; a running daemon restarts itself
 ```
 
 | Key | Default | Range | Effect |
@@ -129,12 +129,14 @@ petcli config speed 0.5              # set one; a running daemon restarts itself
 | `anchor` | `bottom` | `bottom`, `top`, `bottom-right`, `top-right` | Which part of the terminal the pets keep to |
 | `offset` | `0` | −40–40 | Full-width anchors: rows in from the edge. Right-hand anchors: columns added to the band's half-width |
 
-Settings live in `$XDG_CONFIG_HOME/petcli/config.toml`, defaulting to
-`~/.config/petcli/config.toml` — including on macOS, since a file you edit by
+Settings live in `$XDG_CONFIG_HOME/pokepet/config.toml`, defaulting to
+`~/.config/pokepet/config.toml` — including on macOS, since a file you edit by
 hand does not belong in `~/Library/Application Support`. Editing it directly
 works just as well as the `config` command; the daemon reads it at startup.
-A file that fails to parse is never silently overwritten: `petcli config <key>
+A file that fails to parse is never silently overwritten: `pokepet config <key>
 <value>` refuses rather than replacing your settings with defaults.
+An existing `petcli` config file and data directory — the name this project
+shipped under before — are moved into place automatically on first run.
 
 ```toml
 [pets]
@@ -173,7 +175,7 @@ so changing the frame rate cannot silently rescale how often pets stop or turn.
 
 ## How it works
 
-`petcli` spawns a background daemon that re-opens the current terminal directly (`/dev/tty` on Linux/macOS, `CONOUT$` on Windows). Each frame:
+`pokepet` spawns a background daemon that re-opens the current terminal directly (`/dev/tty` on Linux/macOS, `CONOUT$` on Windows). Each frame:
 
 1. Cursor position is saved with `\x1b7` (DECSC)
 2. Each pet's previous sprite is withdrawn — its placement is deleted, or in
@@ -183,13 +185,13 @@ so changing the frame rate cannot silently rescale how often pets stop or turn.
 
 Your shell prompt and typing are completely unaffected. Pets bounce off all four terminal edges using a 2D velocity walker (think DVD screensaver). Terminal size is queried live via `TIOCGWINSZ` so resizing is handled correctly.
 
-The daemon is managed via a PID file next to the saved party — `~/.local/share/petcli/daemon.pid` on Linux, `~/Library/Application Support/petcli/daemon.pid` on macOS, `%APPDATA%\petcli\daemon.pid` on Windows. `petcli stop` sends `SIGTERM` on Unix or runs `taskkill /F /PID` on Windows, then removes the file.
+The daemon is managed via a PID file next to the saved party — `~/.local/share/pokepet/daemon.pid` on Linux, `~/Library/Application Support/pokepet/daemon.pid` on macOS, `%APPDATA%\pokepet\daemon.pid` on Windows. `pokepet stop` sends `SIGTERM` on Unix or runs `taskkill /F /PID` on Windows, then removes the file.
 
 ---
 
 ## Renderer detection
 
-The terminal is *asked*, not guessed. `petcli` sends the Kitty graphics support
+The terminal is *asked*, not guessed. `pokepet` sends the Kitty graphics support
 query (`a=q`) followed by a primary-DA sentinel and waits for the reply, wrapping
 the query in tmux passthrough when it is running in a pane. One round trip
 answers both questions that matter: does the terminal draw images, and does
@@ -205,7 +207,7 @@ directions once tmux is involved.
 | iTerm2, Warp, Tabby | iTerm2 inline images |
 | Alacritty, Terminal.app, anything that does not answer | Unicode half-blocks (`▀`) with ANSI 256-color |
 
-Override with `PETCLI_RENDERER=kitty`, `iterm2`, or `unicode`.
+Override with `POKEPET_RENDERER=kitty`, `iterm2`, or `unicode`.
 
 ### Why tmux needs a different placement strategy
 
@@ -287,7 +289,7 @@ image *first* and retires the old one after; and the periodic re-upload that
 guards against a cleared image store skips any image that is currently on
 screen, because replacing data under a live placement drops it for a moment.
 
-`PETCLI_DEBUG=1` writes `daemon.log` to the data directory, including a
+`POKEPET_DEBUG=1` writes `daemon.log` to the data directory, including a
 once-a-second account of the escape stream:
 
 ```
@@ -317,7 +319,7 @@ scrolls them upward with the text. They are re-placed every frame at 30fps,
 which keeps them visible and roughly in place during a flood of output, but the
 protocol has no viewport-pinned placement to ask for.
 
-**No true fork** — The daemon is launched via `Command::new(current_exe())` with a hidden `--daemon` flag rather than `fork(2)`. An extra `petcli` process will appear in `ps` (Linux/macOS) or Task Manager (Windows).
+**No true fork** — The daemon is launched via `Command::new(current_exe())` with a hidden `--daemon` flag rather than `fork(2)`. An extra `pokepet` process will appear in `ps` (Linux/macOS) or Task Manager (Windows).
 
 **Single terminal session** — The daemon is tied to the TTY of the terminal that launched it. Closing the window kills the daemon. There is no way to reattach.
 
@@ -351,9 +353,34 @@ src/
 │   ├── run.rs          daemon launcher + stop logic (spawn self, PID file)
 │   ├── daemon.rs       main render loop (PetActor per pet, DECSC/DECRC, /dev/tty)
 │   └── picker.rs       ratatui TUI picker (search, gen tabs, async sprite preview)
-├── config.rs           config file (toml, ~/.config/petcli/)
-└── error.rs            PetcliError (thiserror)
+├── config.rs           config file (toml, ~/.config/pokepet/)
+└── error.rs            PokepetError (thiserror)
 ```
+
+---
+
+## Credits
+
+pokepet began as a port of [draytht/cli-pokemon](https://github.com/draytht/cli-pokemon)
+and is a derivative work of it. The terminal-integration half was rewritten to
+get pixel-exact graphics working under Ghostty and tmux; the Pokemon half is
+still largely upstream's.
+
+| Area | Origin |
+|---|---|
+| Kitty/Ghostty graphics renderer | rewritten here |
+| tmux passthrough layer | rewritten here |
+| Terminal capability probe | rewritten here |
+| Walker / animation system | rewritten here |
+| Configuration and placement system | rewritten here |
+| Pokedex data | substantially upstream |
+| Sprite fetching | substantially upstream |
+| Party / state model | substantially upstream |
+| Evolution and interaction sim | substantially upstream |
+| ratatui picker | substantially upstream |
+
+Sprites come from [jakobhoeg/vscode-pokemon](https://github.com/jakobhoeg/vscode-pokemon)
+— that pack is the source of every Gen 1–4 animation here, and of the idea.
 
 ---
 
@@ -370,4 +397,6 @@ src/
 
 ## License
 
-MIT OR Apache-2.0
+Dual licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your
+option. Upstream `cli-pokemon`, from which this project is derived, was
+published under the same dual license.

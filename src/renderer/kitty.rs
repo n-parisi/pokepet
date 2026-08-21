@@ -92,7 +92,7 @@ pub struct KittyRenderer {
     placed: HashMap<u32, Placement>,
     seq: Vec<u8>,
     cells: String,
-    /// What we asked the terminal to do, for `PETCLI_DEBUG` accounting. Bytes
+    /// What we asked the terminal to do, for `POKEPET_DEBUG` accounting. Bytes
     /// per second is the number that matters: image data dwarfs everything else.
     traffic: Traffic,
 }

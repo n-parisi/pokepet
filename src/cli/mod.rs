@@ -4,8 +4,8 @@ use clap::{Parser, Subcommand};
 
 #[derive(Parser)]
 #[command(
-    name = "petcli",
-    about = "Animated Pokemon pets living in your terminal",
+    name = "pokepet",
+    about = "Pixel-exact animated Pokemon pets that walk around your terminal",
     version
 )]
 pub struct Cli {
@@ -51,9 +51,9 @@ pub enum Commands {
     Pokemon,
     /// Browse all 493 Pokemon with live sprite preview and add to your party
     Pick,
-    /// Remove a Pokemon from your party by its slot number (see `petcli status`)
+    /// Remove a Pokemon from your party by its slot number (see `pokepet status`)
     Remove {
-        /// Slot number shown in `petcli status` (e.g. 2 to remove the 2nd Pokemon)
+        /// Slot number shown in `pokepet status` (e.g. 2 to remove the 2nd Pokemon)
         number: usize,
     },
     /// Wipe all Pokemon from your party (does not stop the daemon)

@@ -1,7 +1,7 @@
 use thiserror::Error;
 
 #[derive(Debug, Error)]
-pub enum PetcliError {
+pub enum PokepetError {
     #[error("state file not found or corrupted: {0}")]
     StateLoad(#[from] serde_json::Error),
 

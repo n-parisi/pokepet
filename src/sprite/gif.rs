@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use image::RgbaImage;
 
-use crate::error::PetcliError;
+use crate::error::PokepetError;
 
 #[derive(Debug, Clone)]
 pub struct DecodedFrame {
@@ -22,7 +22,7 @@ pub fn decode_gif(data: &[u8]) -> Result<Vec<DecodedFrame>> {
 
     let mut decoder = opts
         .read_info(std::io::Cursor::new(data))
-        .map_err(|e: gif::DecodingError| PetcliError::SpriteDecode(e.to_string()))?;
+        .map_err(|e: gif::DecodingError| PokepetError::SpriteDecode(e.to_string()))?;
 
     let mut screen = Screen::new_decoder(&decoder);
     let mut frames = Vec::new();
@@ -32,7 +32,7 @@ pub fn decode_gif(data: &[u8]) -> Result<Vec<DecodedFrame>> {
             Ok(Some(frame)) => {
                 screen
                     .blit_frame(frame)
-                    .map_err(|e| PetcliError::SpriteDecode(e.to_string()))?;
+                    .map_err(|e| PokepetError::SpriteDecode(e.to_string()))?;
 
                 let px = screen.pixels_rgba();
                 let width = px.width() as u32;
@@ -55,12 +55,12 @@ pub fn decode_gif(data: &[u8]) -> Result<Vec<DecodedFrame>> {
                 frames.push(DecodedFrame { pixels: img, delay_ms });
             }
             Ok(None) => break,
-            Err(e) => return Err(PetcliError::SpriteDecode(e.to_string()).into()),
+            Err(e) => return Err(PokepetError::SpriteDecode(e.to_string()).into()),
         }
     }
 
     if frames.is_empty() {
-        return Err(PetcliError::SpriteDecode("GIF contained no frames".into()).into());
+        return Err(PokepetError::SpriteDecode("GIF contained no frames".into()).into());
     }
 
     Ok(frames)

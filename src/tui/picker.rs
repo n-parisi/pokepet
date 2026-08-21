@@ -1,4 +1,4 @@
-//! Interactive Pokemon picker TUI — opened by `petcli pokemon`.
+//! Interactive Pokemon picker TUI — opened by `pokepet pokemon`.
 //!
 //! Layout:
 //!   ┌── Gen tabs ──────────────────────────────────────────────┐
@@ -391,16 +391,16 @@ pub async fn run(party: &mut Party, renderer_kind: RendererKind) -> Result<()> {
 
     // Apply selection to party
     if let Some((species_id, shiny)) = state.added {
-        use crate::error::PetcliError;
+        use crate::error::PokepetError;
         match party.add_pet(Pet::new_alive(species_id, shiny)) {
             Ok(_) => {
                 let name = POKEMON.iter().find(|(id, _)| *id == species_id)
                     .map(|(_, n)| *n).unwrap_or("Pokemon");
                 println!("Added {}{}!", name, if shiny { " ✦ (shiny)" } else { "" });
-                println!("Run `petcli` to see them walk!");
+                println!("Run `pokepet` to see them walk!");
             }
-            Err(PetcliError::PartyFull) => {
-                eprintln!("Party is full (6 Pokemon max). Use `petcli set` to replace one.");
+            Err(PokepetError::PartyFull) => {
+                eprintln!("Party is full (6 Pokemon max). Use `pokepet set` to replace one.");
             }
             Err(e) => return Err(e.into()),
         }

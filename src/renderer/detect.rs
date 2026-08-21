@@ -23,7 +23,7 @@ const PROBE_TIMEOUT: Duration = Duration::from_millis(600);
 
 /// Detect the best renderer for the current terminal environment.
 pub fn detect() -> RendererKind {
-    if let Ok(val) = std::env::var("PETCLI_RENDERER") {
+    if let Ok(val) = std::env::var("POKEPET_RENDERER") {
         match val.to_lowercase().as_str() {
             "kitty" => return RendererKind::Kitty,
             "iterm2" => return RendererKind::Iterm2,
