@@ -12,6 +12,12 @@ pub struct Party {
     pub wallet: u32,
 }
 
+impl Default for Party {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Party {
     pub fn new() -> Self {
         Self {

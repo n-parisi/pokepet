@@ -161,9 +161,8 @@ pub async fn fetch_sprite_pair(
 
         if let Some(idle) = get_bytes(&client, &idle_url).await {
             std::fs::write(&idle_cache, &idle)?;
-            let walk = get_bytes(&client, &walk_url).await.map(|w| {
-                let _ = std::fs::write(&walk_cache, &w);
-                w
+            let walk = get_bytes(&client, &walk_url).await.inspect(|w| {
+                let _ = std::fs::write(&walk_cache, w);
             });
             return Ok((idle, walk, true, SpriteSource::Pack));
         }

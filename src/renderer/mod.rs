@@ -28,7 +28,7 @@ pub fn cell_pixels() -> Option<(u16, u16)> {
         if ws.ws_col == 0 || ws.ws_row == 0 || ws.ws_xpixel == 0 || ws.ws_ypixel == 0 {
             return None;
         }
-        return Some((ws.ws_xpixel / ws.ws_col, ws.ws_ypixel / ws.ws_row));
+        Some((ws.ws_xpixel / ws.ws_col, ws.ws_ypixel / ws.ws_row))
     }
     #[cfg(not(unix))]
     None

@@ -407,7 +407,7 @@ pub async fn run(renderer_kind: RendererKind) -> Result<()> {
         last_tick = Instant::now();
 
         ticks = ticks.wrapping_add(1);
-        if watch_visibility && ticks % 8 == 0 {
+        if watch_visibility && ticks.is_multiple_of(8) {
             let now_visible = tmux::pane_visible();
             if now_visible != visible {
                 visible = now_visible;
@@ -425,7 +425,7 @@ pub async fn run(renderer_kind: RendererKind) -> Result<()> {
 
         // Motion trace: cell column plus the sub-cell pixel offset, which is
         // what makes walking look continuous rather than stepped.
-        if ticks % 20 == 0 {
+        if ticks.is_multiple_of(20) {
             if let Some(a) = actors.first() {
                 let (x_px, _) = a.sub_cell_offset(cell);
                 debug_log(&format!(
@@ -447,7 +447,7 @@ pub async fn run(renderer_kind: RendererKind) -> Result<()> {
         // Escape-stream accounting, once a second. Deletes should be zero while
         // pets are simply walking: a delete per frame is a gap the terminal can
         // render, which is what flashing looked like.
-        if renderer_kind == RendererKind::Kitty && ticks % (1000 / FRAME_MS as u32).max(1) == 0 {
+        if renderer_kind == RendererKind::Kitty && ticks.is_multiple_of((1000 / FRAME_MS as u32).max(1)) {
             let t = kitty.take_traffic();
             debug_log(&format!(
                 "traffic/s: placements={} deletes={} transmits={} bytes={} pets={}",
@@ -471,7 +471,7 @@ pub async fn run(renderer_kind: RendererKind) -> Result<()> {
         // re-sent on a slow rotation. This is insurance, not per-frame work:
         // one image every few frames still repopulates everything in seconds,
         // at a fraction of the escape traffic.
-        if renderer_kind == RendererKind::Kitty && ticks % 3 == 0 {
+        if renderer_kind == RendererKind::Kitty && ticks.is_multiple_of(3) {
             let _ = kitty.refresh_next(&mut out);
         }
 
@@ -576,103 +576,6 @@ impl FrameCursor {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::config::PetsConfig;
-
-    fn pace(anim: f32) -> AnimPace {
-        AnimPace::from_config(&PetsConfig {
-            anim,
-            ..PetsConfig::default()
-        })
-    }
-
-    /// The point of distance-driven frames: a pet that walks half as far moves
-    /// its legs half as much, rather than animating on a wall clock.
-    #[test]
-    fn walk_frames_track_distance_not_time() {
-        let anim = pace(1.0);
-        let mut slow = FrameCursor::default();
-        let mut fast = FrameCursor::default();
-
-        // Same number of ticks, one covering a tenth of the ground.
-        for _ in 0..100 {
-            slow.walked(0.02, &anim);
-            fast.walked(0.20, &anim);
-        }
-
-        assert_eq!(slow.current(true), (100.0 * 0.02 / anim.stride) as usize);
-        assert_eq!(fast.current(true), (100.0 * 0.20 / anim.stride) as usize);
-        assert!(
-            fast.current(true) >= slow.current(true) * 9,
-            "slow={} fast={}",
-            slow.current(true),
-            fast.current(true)
-        );
-    }
-
-    #[test]
-    fn a_crawling_pet_barely_animates() {
-        let anim = pace(1.0);
-        let mut cursor = FrameCursor::default();
-        // `speed = 0.02` is about 0.003 columns per tick.
-        for _ in 0..80 {
-            cursor.walked(0.003, &anim);
-        }
-        assert_eq!(
-            cursor.current(true),
-            0,
-            "a pet creeping for 10 seconds should not have finished a stride"
-        );
-    }
-
-    #[test]
-    fn anim_multiplier_scales_leg_speed() {
-        let (calm, busy) = (pace(0.5), pace(2.0));
-        assert!(calm.stride > busy.stride, "lower anim must need more travel per frame");
-
-        let mut calm_cursor = FrameCursor::default();
-        let mut busy_cursor = FrameCursor::default();
-        for _ in 0..100 {
-            calm_cursor.walked(0.1, &calm);
-            busy_cursor.walked(0.1, &busy);
-        }
-        assert!(
-            busy_cursor.current(true) > calm_cursor.current(true),
-            "calm={} busy={}",
-            calm_cursor.current(true),
-            busy_cursor.current(true)
-        );
-    }
-
-    #[test]
-    fn idle_frames_advance_on_a_slow_clock() {
-        let anim = pace(1.0);
-        let mut cursor = FrameCursor::default();
-        for _ in 0..anim.idle_ticks {
-            cursor.rested(&anim);
-        }
-        assert_eq!(cursor.current(false), 1);
-        // Resting must not disturb the walk cycle.
-        assert_eq!(cursor.current(true), 0);
-    }
-
-    #[test]
-    fn walk_and_idle_cursors_are_independent() {
-        let anim = pace(1.0);
-        let mut cursor = FrameCursor::default();
-        // Deliberately not an exact multiple of the stride: asserting on a
-        // float boundary would make this test about rounding, not independence.
-        cursor.walked(anim.stride * 3.5, &anim);
-        for _ in 0..(anim.idle_ticks * 2) {
-            cursor.rested(&anim);
-        }
-        assert_eq!(cursor.current(true), 3);
-        assert_eq!(cursor.current(false), 2);
-    }
-}
-
 // ── Diagnostics ───────────────────────────────────────────────────────────────
 
 /// The daemon runs detached with stdout and stderr on `/dev/null`, so when it
@@ -774,5 +677,102 @@ impl UnicodeFrames {
             return &EMPTY;
         }
         &bank[idx % bank.len()]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::PetsConfig;
+
+    fn pace(anim: f32) -> AnimPace {
+        AnimPace::from_config(&PetsConfig {
+            anim,
+            ..PetsConfig::default()
+        })
+    }
+
+    /// The point of distance-driven frames: a pet that walks half as far moves
+    /// its legs half as much, rather than animating on a wall clock.
+    #[test]
+    fn walk_frames_track_distance_not_time() {
+        let anim = pace(1.0);
+        let mut slow = FrameCursor::default();
+        let mut fast = FrameCursor::default();
+
+        // Same number of ticks, one covering a tenth of the ground.
+        for _ in 0..100 {
+            slow.walked(0.02, &anim);
+            fast.walked(0.20, &anim);
+        }
+
+        assert_eq!(slow.current(true), (100.0 * 0.02 / anim.stride) as usize);
+        assert_eq!(fast.current(true), (100.0 * 0.20 / anim.stride) as usize);
+        assert!(
+            fast.current(true) >= slow.current(true) * 9,
+            "slow={} fast={}",
+            slow.current(true),
+            fast.current(true)
+        );
+    }
+
+    #[test]
+    fn a_crawling_pet_barely_animates() {
+        let anim = pace(1.0);
+        let mut cursor = FrameCursor::default();
+        // `speed = 0.02` is about 0.003 columns per tick.
+        for _ in 0..80 {
+            cursor.walked(0.003, &anim);
+        }
+        assert_eq!(
+            cursor.current(true),
+            0,
+            "a pet creeping for 10 seconds should not have finished a stride"
+        );
+    }
+
+    #[test]
+    fn anim_multiplier_scales_leg_speed() {
+        let (calm, busy) = (pace(0.5), pace(2.0));
+        assert!(calm.stride > busy.stride, "lower anim must need more travel per frame");
+
+        let mut calm_cursor = FrameCursor::default();
+        let mut busy_cursor = FrameCursor::default();
+        for _ in 0..100 {
+            calm_cursor.walked(0.1, &calm);
+            busy_cursor.walked(0.1, &busy);
+        }
+        assert!(
+            busy_cursor.current(true) > calm_cursor.current(true),
+            "calm={} busy={}",
+            calm_cursor.current(true),
+            busy_cursor.current(true)
+        );
+    }
+
+    #[test]
+    fn idle_frames_advance_on_a_slow_clock() {
+        let anim = pace(1.0);
+        let mut cursor = FrameCursor::default();
+        for _ in 0..anim.idle_ticks {
+            cursor.rested(&anim);
+        }
+        assert_eq!(cursor.current(false), 1);
+        // Resting must not disturb the walk cycle.
+        assert_eq!(cursor.current(true), 0);
+    }
+
+    #[test]
+    fn walk_and_idle_cursors_are_independent() {
+        let anim = pace(1.0);
+        let mut cursor = FrameCursor::default();
+        // Deliberately not an exact multiple of the stride: asserting on a
+        // float boundary would make this test about rounding, not independence.
+        cursor.walked(anim.stride * 3.5, &anim);
+        for _ in 0..(anim.idle_ticks * 2) {
+            cursor.rested(&anim);
+        }
+        assert_eq!(cursor.current(true), 3);
+        assert_eq!(cursor.current(false), 2);
     }
 }

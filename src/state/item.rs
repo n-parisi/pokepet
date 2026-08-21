@@ -11,6 +11,12 @@ pub struct Inventory {
     pub stacks: Vec<ItemStack>,
 }
 
+impl Default for Inventory {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Inventory {
     pub fn new() -> Self {
         Self {

@@ -69,11 +69,10 @@ pub fn use_item(party: &mut Party, kind: &ItemKind) -> Result<SimEvent, PokepetE
     pet.stats.clamp();
 
     // Revive fixes fainted
-    if matches!(kind, ItemKind::Medicine(_)) {
-        if matches!(pet.status, PetStatus::Fainted) {
+    if matches!(kind, ItemKind::Medicine(_))
+        && matches!(pet.status, PetStatus::Fainted) {
             pet.status = PetStatus::Alive;
         }
-    }
 
     Ok(check_level_and_evolution(party))
 }

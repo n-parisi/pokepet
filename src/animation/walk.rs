@@ -790,7 +790,7 @@ mod tests {
         }
         w.resize(20, 10);
         assert!(w.col() <= 20 - SPRITE_W);
-        assert!(w.row() <= 10 - SPRITE_H - 1);
+        assert!(w.row() < 10 - SPRITE_H);
     }
 
     #[test]
@@ -806,7 +806,7 @@ mod tests {
         );
         for _ in 0..500 {
             w.tick(&mut rng);
-            assert!(w.row() <= 7 - SPRITE_H - 1);
+            assert!(w.row() < 7 - SPRITE_H);
         }
     }
 

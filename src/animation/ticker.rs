@@ -17,6 +17,12 @@ pub struct AnimTicker {
     pending_event: Option<AnimEvent>,
 }
 
+impl Default for AnimTicker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl AnimTicker {
     pub fn new() -> Self {
         Self {
