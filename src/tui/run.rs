@@ -95,6 +95,15 @@ pub async fn start(party: Party, renderer_kind: RendererKind, announce: Announce
         .stdout(Stdio::null())
         .stderr(Stdio::null());
 
+    // The daemon compares this against the terminal's foreground process group
+    // to tell an idle prompt from a program that owns the screen. Our parent is
+    // the shell that ran us, and an interactive shell leads its own group.
+    #[cfg(unix)]
+    cmd.env(
+        "POKEPET_SHELL_PGID",
+        std::os::unix::process::parent_id().to_string(),
+    );
+
     // On Windows, prevent a console window from appearing for the child process
     #[cfg(windows)]
     {

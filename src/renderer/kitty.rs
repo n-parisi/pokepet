@@ -79,6 +79,11 @@ pub struct KittyRenderer {
     mode: Mode,
     /// Wrap graphics commands in tmux's DCS passthrough.
     wrap: bool,
+    /// Attach pixel data to every placement. Set while another program owns the
+    /// terminal: full-screen apps clear the screen or switch to the alternate
+    /// screen, Ghostty frees our image data when they do, and a background
+    /// process cannot read the `ENOENT` that every later placement earns.
+    armored: bool,
     /// Pixel size of one cell, for sub-cell offsets.
     cell: (u16, u16),
     /// image id → encoded PNG, kept so lost uploads can be resent.
@@ -121,6 +126,7 @@ impl KittyRenderer {
         Self {
             mode,
             wrap,
+            armored: false,
             cell: (cell.0.max(1), cell.1.max(1)),
             images: HashMap::new(),
             rotation: Vec::new(),
@@ -136,6 +142,25 @@ impl KittyRenderer {
     /// Escape traffic since the last call, then reset.
     pub fn take_traffic(&mut self) -> Traffic {
         std::mem::take(&mut self.traffic)
+    }
+
+    /// While another program owns the terminal, every frame carries its own
+    /// pixels rather than trusting the terminal to still hold them.
+    pub fn set_armored(&mut self, on: bool) {
+        self.armored = on;
+    }
+
+    /// Re-send every image we own, in one burst. Used when the terminal is
+    /// handed back to the shell: whatever was running may have cleared the
+    /// screen on its way out. Placements are dropped by the re-transmit, so the
+    /// caller must re-place its sprites in the same frame.
+    pub fn rearm_all(&mut self, out: &mut impl Write) -> Result<()> {
+        for image_id in self.rotation.clone() {
+            if let Some(png) = self.images.get(&image_id).cloned() {
+                self.chunked(&format!("a=t,f=100,i={image_id},q=2"), &png, out)?;
+            }
+        }
+        Ok(())
     }
 
     /// Prepare and transmit one frame, scaled by `scale` with nearest-neighbour
@@ -169,6 +194,9 @@ impl KittyRenderer {
     /// Nothing is ever withdrawn before the replacement is on screen. Deleting
     /// first leaves a moment with no sprite, and the terminal is free to
     /// composite a frame in that window — which is exactly what a flash is.
+    ///
+    /// Armored, the pixels ride along with the placement, so a terminal that
+    /// has forgotten this image draws it anyway instead of ignoring us.
     pub fn place(&mut self, id: u32, target: Placement, out: &mut impl Write) -> Result<()> {
         let prev = self.placed.get(&id).copied();
 
@@ -181,11 +209,15 @@ impl KittyRenderer {
                 );
                 // No c/r: the image is drawn at its natural pixel size, so the
                 // terminal never resamples it.
-                self.gfx(
-                    out,
-                    &format!("a=p,i={},p={id},X={x},Y={y},C=1,q=2", target.image_id),
-                    &[],
-                )?;
+                let keys = format!("i={},p={id},X={x},Y={y},C=1,q=2", target.image_id);
+                match self.armoured_png(target.image_id) {
+                    // `a=T` transmits and displays in one command. Re-sending
+                    // data does drop that image's own placements, but inside a
+                    // single command there is no rendered frame for the gap to
+                    // land in.
+                    Some(png) => self.chunked(&format!("a=T,f=100,{keys}"), &png, out)?,
+                    None => self.gfx(out, &format!("a=p,{keys}"), &[])?,
+                }
                 // A placement id belongs to its image, so the previous frame's
                 // placement is a separate object and has to be retired — after
                 // the new one is up, so the two overlap rather than gap.
@@ -196,6 +228,10 @@ impl KittyRenderer {
             Mode::Placeholder => {
                 // Cells are the placement here, so write the new ones first and
                 // then blank only what the new footprint does not already cover.
+                if let Some(png) = self.armoured_png(target.image_id) {
+                    let keys = format!("a=t,f=100,i={},q=2", target.image_id);
+                    self.chunked(&keys, &png, out)?;
+                }
                 self.write_placeholder_cells(out, target)?;
                 if let Some(prev) = prev.filter(|p| (p.col, p.row) != (target.col, target.row)) {
                     self.blank_outside(out, prev, target)?;
@@ -205,6 +241,11 @@ impl KittyRenderer {
 
         self.placed.insert(id, target);
         Ok(())
+    }
+
+    /// This frame's pixels, when armored and we still hold them.
+    fn armoured_png(&self, image_id: u32) -> Option<Vec<u8>> {
+        self.armored.then(|| self.images.get(&image_id).cloned())?
     }
 
     /// Re-send one image, cycling through them. Cheap insurance against a
@@ -217,6 +258,9 @@ impl KittyRenderer {
     /// never does, and skipping it forever would leave it permanently invisible
     /// after a `clear`. So if every image is live, one is refreshed anyway.
     pub fn refresh_next(&mut self, out: &mut impl Write) -> Result<()> {
+        if self.armored {
+            return Ok(()); // every frame already carries its own pixels
+        }
         let mut fallback = None;
         for _ in 0..self.rotation.len() {
             let idx = self.next_refresh % self.rotation.len();
@@ -304,18 +348,7 @@ impl KittyRenderer {
     }
 
     fn transmit(&mut self, image_id: u32, png: &[u8], out: &mut impl Write) -> Result<()> {
-        let encoded = B64.encode(png);
-        let bytes = encoded.as_bytes();
-        let last = bytes.len().div_ceil(CHUNK_SIZE).saturating_sub(1);
-
-        for (i, chunk) in bytes.chunks(CHUNK_SIZE).enumerate() {
-            let more = u8::from(i < last);
-            if i == 0 {
-                self.gfx(out, &format!("a=t,f=100,i={image_id},q=2,m={more}"), chunk)?;
-            } else {
-                self.gfx(out, &format!("m={more}"), chunk)?;
-            }
-        }
+        self.chunked(&format!("a=t,f=100,i={image_id},q=2"), png, out)?;
 
         // Placeholder cells refer to a virtual placement, which the transmit
         // above just invalidated.
@@ -323,16 +356,32 @@ impl KittyRenderer {
             if let Some(p) = self.placed.values().find(|p| p.image_id == image_id).copied() {
                 self.gfx(
                     out,
-                    &format!(
-                        "a=p,U=1,i={image_id},c={},r={},q=2",
-                        p.cols, p.rows
-                    ),
+                    &format!("a=p,U=1,i={image_id},c={},r={},q=2", p.cols, p.rows),
                     &[],
                 )?;
             }
         }
 
         self.uploaded.insert(image_id);
+        Ok(())
+    }
+
+    /// One graphics command carrying `png`, split into protocol-sized chunks.
+    /// `keys` describe the whole command and ride on the first chunk; the
+    /// terminal acts on the command when the last chunk arrives.
+    fn chunked(&mut self, keys: &str, png: &[u8], out: &mut impl Write) -> Result<()> {
+        let encoded = B64.encode(png);
+        let bytes = encoded.as_bytes();
+        let last = bytes.len().div_ceil(CHUNK_SIZE).saturating_sub(1);
+
+        for (i, chunk) in bytes.chunks(CHUNK_SIZE).enumerate() {
+            let more = u8::from(i < last);
+            if i == 0 {
+                self.gfx(out, &format!("{keys},m={more}"), chunk)?;
+            } else {
+                self.gfx(out, &format!("m={more}"), chunk)?;
+            }
+        }
         Ok(())
     }
 
@@ -441,6 +490,11 @@ impl KittyRenderer {
             self.traffic.deletes += 1;
         } else if payload.starts_with("a=t") {
             self.traffic.transmits += 1;
+        } else if payload.starts_with("a=T") {
+            // Transmit and display: one command doing both jobs, counted as
+            // both so the traffic line stays honest about what it cost.
+            self.traffic.transmits += 1;
+            self.traffic.placements += 1;
         }
 
         tmux::write_escaped(out, &self.seq, self.wrap)
@@ -651,5 +705,108 @@ mod tests {
             String::from_utf8_lossy(&out).contains("a=t,f=100,i=7"),
             "the only image was never refreshed, so a clear would be permanent"
         );
+    }
+
+    /// The reason armor exists: a full-screen app clears the screen, Ghostty
+    /// frees the image data, and a plain placement afterwards draws nothing at
+    /// all. Sending the pixels with the placement cannot fail that way.
+    #[test]
+    fn armored_frames_carry_their_own_pixels() {
+        let mut k = direct();
+        let mut sink = Vec::new();
+        k.upload(7, &frame(4), false, 1, &mut sink).unwrap();
+        k.set_armored(true);
+
+        let mut out = Vec::new();
+        k.place(1, at(7, 0, 0), &mut out).unwrap();
+        let s = String::from_utf8_lossy(&out);
+
+        assert!(s.contains("a=T,f=100,i=7,p=1"), "not a transmit-and-display: {s:?}");
+        assert!(!s.contains("a=p,i=7"), "still sent a bare placement: {s:?}");
+    }
+
+    /// Armor must not undo the ordering that killed the original flash.
+    #[test]
+    fn armored_frame_swaps_still_place_before_deleting() {
+        let mut k = direct();
+        let mut sink = Vec::new();
+        k.upload(7, &frame(4), false, 1, &mut sink).unwrap();
+        k.upload(8, &frame(4), false, 1, &mut sink).unwrap();
+        k.set_armored(true);
+        k.place(1, at(7, 0, 0), &mut sink).unwrap();
+
+        let mut swap = Vec::new();
+        k.place(1, at(8, 0, 0), &mut swap).unwrap();
+        let s = String::from_utf8_lossy(&swap);
+
+        let place = s.find("a=T,f=100,i=8").expect("new frame not placed");
+        let delete = s.find("a=d,d=i,i=7").expect("old frame not retired");
+        assert!(place < delete, "retired the old frame before the new one: {s:?}");
+    }
+
+    /// At a prompt nothing is clearing the screen, so the pixels stay home.
+    #[test]
+    fn the_frugal_path_sends_no_pixels() {
+        let mut k = direct();
+        let mut sink = Vec::new();
+        k.upload(7, &frame(4), false, 1, &mut sink).unwrap();
+
+        let mut out = Vec::new();
+        k.place(1, at(7, 0, 0), &mut out).unwrap();
+        let s = String::from_utf8_lossy(&out);
+
+        assert!(s.contains("a=p,i=7,p=1"), "no placement emitted: {s:?}");
+        assert!(!s.contains("a=T"), "paid for pixels at an idle prompt: {s:?}");
+    }
+
+    /// The healing rotation is insurance against a store we cannot inspect.
+    /// Armored, every frame already carries its data, so the rotation is waste.
+    #[test]
+    fn armor_makes_the_refresh_rotation_redundant() {
+        let mut k = direct();
+        let mut sink = Vec::new();
+        k.upload(7, &frame(4), false, 1, &mut sink).unwrap();
+        k.upload(8, &frame(4), false, 1, &mut sink).unwrap();
+        k.set_armored(true);
+
+        let mut out = Vec::new();
+        k.refresh_next(&mut out).unwrap();
+        assert!(out.is_empty(), "refreshed anyway while armored: {out:?}");
+    }
+
+    /// Handing the terminal back is the one moment we know something may have
+    /// cleared the screen, so everything is re-sent at once rather than over a
+    /// second of rotation.
+    #[test]
+    fn handing_the_terminal_back_re_sends_every_image() {
+        let mut k = direct();
+        let mut sink = Vec::new();
+        k.upload(7, &frame(4), false, 1, &mut sink).unwrap();
+        k.upload(8, &frame(4), false, 1, &mut sink).unwrap();
+
+        let mut out = Vec::new();
+        k.rearm_all(&mut out).unwrap();
+        let s = String::from_utf8_lossy(&out);
+
+        assert!(s.contains("a=t,f=100,i=7"), "image 7 not re-sent: {s:?}");
+        assert!(s.contains("a=t,f=100,i=8"), "image 8 not re-sent: {s:?}");
+    }
+
+    /// Under tmux the cells are the placement, so armor means refreshing the
+    /// data behind them — before the cells that point at it.
+    #[test]
+    fn armored_placeholder_cells_are_backed_by_fresh_data() {
+        let mut k = KittyRenderer::with_mode(Mode::Placeholder, false, (10, 20));
+        let mut sink = Vec::new();
+        k.upload(7, &frame(4), false, 1, &mut sink).unwrap();
+        k.set_armored(true);
+
+        let mut out = Vec::new();
+        k.place(1, at(7, 4, 2), &mut out).unwrap();
+        let s = String::from_utf8_lossy(&out);
+
+        let data = s.find("a=t,f=100,i=7").expect("cells were not re-backed by data");
+        let cells = s.find('\u{10EEEE}').expect("no placeholder cells written");
+        assert!(data < cells, "wrote cells before the data they point at: {s:?}");
     }
 }

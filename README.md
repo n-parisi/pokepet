@@ -284,20 +284,44 @@ on terminals that implement only the base protocol, Ghostty included.
 **Nothing is ever taken down before its replacement is up.** A placement that is
 withdrawn and re-made each frame leaves a gap, and the terminal is free to
 composite a frame inside it — visible as an occasional flash. So a moving pet is
-one placement command per frame and nothing else; a frame swap places the new
-image *first* and retires the old one after; and the periodic re-upload that
-guards against a cleared image store skips any image that is currently on
-screen, because replacing data under a live placement drops it for a moment.
+one placement command per frame and nothing else, and a frame swap places the
+new image *first*, retiring the old one after.
+
+**Full-screen programs make the terminal forget our sprites.** Clearing the
+screen (`ED 2`), switching to the alternate screen, or a full reset all free the
+image *data* in Ghostty, not just the placements — every placement afterwards
+answers `ENOENT`, and a background process cannot read that reply without
+stealing the shell's input. Measured against Ghostty 1.3.1, with the daemon's
+own placement pattern:
+
+| What the program does | Placements that failed |
+|---|---|
+| full-screen text repaint | 0 |
+| scroll-region churn | 0 |
+| clear scrollback (`ED 3`) | 0 |
+| clear screen (`ED 2`) | **all of them** |
+| alternate-screen switch | **all of them** |
+| full reset (`RIS`) | **all of them** |
+
+So the daemon watches who owns the terminal — `tcgetpgrp` against the pgid of
+the shell that started it, two syscalls and no reading from the tty. At a prompt
+it stays frugal: upload each frame once, then place. While another program is in
+the foreground it *armors* every frame, sending the pixels with the placement as
+a single `a=T` transmit-and-display, which cannot fail because the store was
+wiped. When the terminal comes back to the shell, everything is re-sent in one
+burst, since whatever just exited may have cleared on its way out.
 
 `POKEPET_DEBUG=1` writes `daemon.log` to the data directory, including a
 once-a-second account of the escape stream:
 
 ```
-traffic/s: placements=150 deletes=35 transmits=10 bytes=28616 pets=5
+traffic/s: placements=150 deletes=35 transmits=10 bytes=28616 pets=5 armored=false
 ```
 
 At 30 fps with five pets that is one placement per pet per frame, deletes only
 where an animation frame actually changed, and ~29 KiB/s of terminal traffic.
+Armored, the same five pets cost a PNG per pet per frame — roughly 20× the
+bytes, paid only while a full-screen program is on screen.
 
 ---
 
@@ -308,11 +332,10 @@ where an animation frame actually changed, and ~29 KiB/s of terminal traffic.
 **Sprites overwrite text under tmux** — see *Why tmux needs a different
 placement strategy*. Outside tmux nothing is overwritten.
 
-**Clearing the screen drops the terminal's image store** — a placement made
-afterwards answers `ENOENT`. A background process cannot safely read replies
-from the tty, so images are instead re-sent on a slow rotation, skipping
-whatever is on screen: everything is back within a few seconds of a `clear`, at
-the cost of a small amount of steady escape traffic.
+**A pet can still blink inside a full-screen program** — armor covers the
+placements the daemon makes, but a program that repaints the exact cells under a
+sprite between two of our frames wins that cell for up to 33ms. Nothing is
+dropped for longer than one frame.
 
 **Scrolling still moves sprites** — placements are anchored to cells, so output
 scrolls them upward with the text. They are re-placed every frame at 30fps,

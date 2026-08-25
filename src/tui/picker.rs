@@ -201,6 +201,10 @@ impl PickerState {
             party_ids,
             added: None,
         };
+        // The picker is itself a full-screen app that clears the screen, so its
+        // own redraws can drop the preview's image data. One sprite at preview
+        // rate is cheap enough to always carry its pixels.
+        s.kitty.set_armored(true);
         s.rebuild_filter();
         s
     }

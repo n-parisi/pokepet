@@ -50,6 +50,39 @@ fn tty_size() -> (u16, u16) {
     crossterm::terminal::size().unwrap_or((80, 24))
 }
 
+// ── Platform: who owns the terminal ───────────────────────────────────────────
+
+/// The process group of the shell that started us, if it passed it down.
+fn spawning_shell() -> Option<i32> {
+    std::env::var("POKEPET_SHELL_PGID").ok()?.parse().ok()
+}
+
+/// Is something other than that shell in the foreground of our terminal?
+///
+/// Full-screen programs clear the screen and switch to the alternate screen,
+/// and Ghostty frees our image data when they do — every placement afterwards
+/// fails with `ENOENT`, which a background process cannot read. So while a
+/// program owns the terminal we stop trusting it to remember our sprites and
+/// send the pixels with every frame instead.
+///
+/// Two syscalls and no reading from the tty: the foreground process group is
+/// public information about the terminal, not input meant for the shell.
+#[cfg(unix)]
+fn program_owns_tty(tty: &std::fs::File, shell: Option<i32>) -> bool {
+    use std::os::fd::AsRawFd;
+    let Some(shell) = shell else {
+        return true; // nobody told us which shell to expect: assume the worst
+    };
+    let fg = unsafe { libc::tcgetpgrp(tty.as_raw_fd()) };
+    fg > 0 && fg != shell
+}
+
+/// No cheap console equivalent, so Windows keeps the frugal path.
+#[cfg(windows)]
+fn program_owns_tty(_tty: &std::fs::File, _shell: Option<i32>) -> bool {
+    false
+}
+
 // ── Per-pet state ─────────────────────────────────────────────────────────────
 
 struct PetActor {
@@ -373,6 +406,11 @@ pub async fn run(renderer_kind: RendererKind) -> Result<()> {
     let mut visible = true;
     let mut ticks: u32 = 0;
 
+    // Sprites are armored while a program owns the terminal; at a prompt the
+    // frugal path (upload once, then just place) is enough.
+    let shell = spawning_shell();
+    let mut armored = false;
+
     save_cursor(&mut out)?;
     draw_hint(&mut out, cols, rows, &party)?;
     restore_cursor(&mut out)?;
@@ -423,6 +461,25 @@ pub async fn run(renderer_kind: RendererKind) -> Result<()> {
             continue;
         }
 
+        // A hand-off between the shell and a full-screen program changes what
+        // we can assume the terminal still holds for us.
+        if renderer_kind == RendererKind::Kitty {
+            let busy = program_owns_tty(&out, shell);
+            if busy != armored {
+                armored = busy;
+                kitty.set_armored(busy);
+                debug_log(&format!("armored={busy}"));
+                if !busy {
+                    // Whatever was running may have cleared the screen on its
+                    // way out. Re-send everything now: the draw below re-places
+                    // it all in this same frame, so nothing is left withdrawn.
+                    save_cursor(&mut out)?;
+                    kitty.rearm_all(&mut out)?;
+                    restore_cursor(&mut out)?;
+                }
+            }
+        }
+
         // Motion trace: cell column plus the sub-cell pixel offset, which is
         // what makes walking look continuous rather than stepped.
         if ticks.is_multiple_of(20) {
@@ -450,12 +507,13 @@ pub async fn run(renderer_kind: RendererKind) -> Result<()> {
         if renderer_kind == RendererKind::Kitty && ticks.is_multiple_of((1000 / FRAME_MS as u32).max(1)) {
             let t = kitty.take_traffic();
             debug_log(&format!(
-                "traffic/s: placements={} deletes={} transmits={} bytes={} pets={}",
+                "traffic/s: placements={} deletes={} transmits={} bytes={} pets={} armored={}",
                 t.placements,
                 t.deletes,
                 t.transmits,
                 t.bytes,
                 actors.len(),
+                armored,
             ));
         }
 
